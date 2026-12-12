@@ -60,7 +60,7 @@ public class RearPetActivity extends Activity {
     private static volatile WeakReference<RearPetActivity> rearInstanceRef = new WeakReference<>(null);
     private static volatile WeakReference<RearPetActivity> frontInstanceRef = new WeakReference<>(null);
 
-    private static final long FACE_DOWN_SLEEP_DELAY_MS = 5000L;
+    static final long FACE_DOWN_SLEEP_DELAY_MS = 5000L;
     private static final long[] RETRY_DELAYS_MS = new long[]{3000L, 6000L, 12000L, 20000L};
 
     private FrameLayout rootLayout;
@@ -230,6 +230,7 @@ public class RearPetActivity extends Activity {
         if (act != null && !act.isFinishing() && !act.isDestroyed()) {
             act.runOnUiThread(() -> {
                 if (!act.isFinishing() && !act.isDestroyed()) {
+                    act.updateEcoSensorRegistration();
                     act.applyRearLockscreenPolicy(act.currentDisplayId());
                 }
             });
@@ -238,7 +239,8 @@ public class RearPetActivity extends Activity {
 
     private void updateEcoSensorRegistration() {
         if (isFrontFullscreenMode()) return;
-        boolean want = hasEverBeenOnRearDisplay && ecoFaceDownEnabled && !isFinishing();
+        boolean want = hasEverBeenOnRearDisplay && ecoFaceDownEnabled && !isFinishing()
+                && !RearGuardService.ownsEcoSensor();
         if (want == ecoSensorRegistered) return;
         if (sensorManager == null) {
             sensorManager = (SensorManager) getSystemService(Context.SENSOR_SERVICE);
@@ -361,6 +363,7 @@ public class RearPetActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        if (rejectUnsafeGuardLanding(getIntent())) return;
         if (!isFrontFullscreenMode()) {
             rearInstanceRef = new WeakReference<>(this);
             createdOnDisplay0 = (currentDisplayId() == 0);
@@ -438,10 +441,29 @@ public class RearPetActivity extends Activity {
     }
 
     private int currentDisplayId() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && getDisplay() != null) {
-            return getDisplay().getDisplayId();
+        Display display = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
+                ? getDisplay() : getWindowManager().getDefaultDisplay();
+        return display == null ? Display.DEFAULT_DISPLAY : display.getDisplayId();
+    }
+
+    private boolean rejectUnsafeGuardLanding(Intent intent) {
+        if (isFrontFullscreenMode() || intent == null || !intent.getBooleanExtra("strict_rear", false)) return false;
+        int actual = currentDisplayId();
+        boolean wrongDisplay = actual != 1 || isMainScreenBounds();
+        boolean invalidRebuild = intent.getBooleanExtra("locked_rebuild", false)
+                && !ShizukuBridge.frontIsOffAndLocked(this);
+        if (!wrongDisplay && !invalidRebuild) return false;
+        DiagLog.log("PetAct", "守护恢复已取消，实际屏幕 d=" + actual);
+        applyRearLockscreenPolicy(Display.DEFAULT_DISPLAY);
+        if (webView != null) {
+            rootLayout.removeView(webView);
+            webView.destroy();
+            webView = null;
+            webViewCreatedDisplayId = -1;
         }
-        return 0;
+        if (wrongDisplay) RearGuardService.notifyUnsafeLanding();
+        try { finishAndRemoveTask(); } catch (RuntimeException e) { finish(); }
+        return true;
     }
 
     private void applyRearLockscreenPolicy(int dId) {
@@ -459,14 +481,22 @@ public class RearPetActivity extends Activity {
             } else {
                 getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
             }
-            getWindow().clearFlags(WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE);
+            getWindow().clearFlags(WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+                    | WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE);
         } else {
             // On Display 0 staging: NEVER touch front lockscreen, NEVER keep Display 0 awake,
             // and NEVER intercept/freeze front touches!
             //noinspection deprecation
             getWindow().clearFlags(WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED);
             getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-            getWindow().addFlags(WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE);
+            getWindow().addFlags(WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+                    | WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE);
+        }
+        WindowManager.LayoutParams attrs = getWindow().getAttributes();
+        float alpha = onRear ? 1f : 0f;
+        if (attrs.alpha != alpha) {
+            attrs.alpha = alpha;
+            getWindow().setAttributes(attrs);
         }
     }
 
@@ -509,6 +539,7 @@ public class RearPetActivity extends Activity {
     }
 
     private void ensureWebViewReadyIfOnTargetDisplay() {
+        if (isFinishing() || rootLayout == null) return;
         if (abortIfBouncedToMainScreen("ensure")) {
             return;
         }
@@ -712,6 +743,12 @@ public class RearPetActivity extends Activity {
     @Override
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
+        if (rejectUnsafeGuardLanding(intent)) return;
+        if (intent != null && intent.getBooleanExtra("strict_rear", false)) {
+            if (getIntent() != null) getIntent().putExtra("strict_rear", true);
+            ensureWebViewReadyIfOnTargetDisplay();
+            return;
+        }
         setIntent(intent);
         extractUrlFromIntent(intent);
         retryAttempt = 0;
@@ -810,6 +847,7 @@ public class RearPetActivity extends Activity {
     @Override
     public void onConfigurationChanged(Configuration newConfig) {
         super.onConfigurationChanged(newConfig);
+        if (isFinishing() || rootLayout == null || rejectMisplacedStrictRear()) return;
         updateTrackedDisplayId();
         applyImmersive();
         logLifecycle("onConfigChanged");
@@ -825,6 +863,7 @@ public class RearPetActivity extends Activity {
     @Override
     protected void onStart() {
         super.onStart();
+        if (isFinishing() || rootLayout == null || rejectMisplacedStrictRear()) return;
         logLifecycle("onStart");
         abortIfBouncedToMainScreen("onStart");
     }
@@ -832,6 +871,7 @@ public class RearPetActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        if (isFinishing() || rootLayout == null || rejectMisplacedStrictRear()) return;
         if (!isFrontFullscreenMode()) {
             isVisible = true;
             updateTrackedDisplayId();
@@ -898,6 +938,7 @@ public class RearPetActivity extends Activity {
                 isVisible = false;
                 activeDisplayId = -1;
                 rearInstanceRef = new WeakReference<>(null);
+                RearGuardService.notifyRearPetLostTop();
             }
         } else if (frontInstanceRef.get() == this) {
             frontInstanceRef = new WeakReference<>(null);
@@ -912,11 +953,17 @@ public class RearPetActivity extends Activity {
     @Override
     public void onWindowFocusChanged(boolean hasFocus) {
         super.onWindowFocusChanged(hasFocus);
+        if (isFinishing() || rootLayout == null || rejectMisplacedStrictRear()) return;
         if (hasFocus) {
             if (abortIfBouncedToMainScreen("focus")) return;
             applyImmersive();
         }
         syncJsDisplayAndEcoState();
+    }
+
+    private boolean rejectMisplacedStrictRear() {
+        return getIntent() != null && (currentDisplayId() != 1 || isMainScreenBounds())
+                && rejectUnsafeGuardLanding(getIntent());
     }
 
     private void applyImmersive() {

@@ -1313,7 +1313,7 @@ def main() -> None:
     phone_url = f"http://{lan_ip}:{args.port}/"
 
     print("=" * 64)
-    print("  小米妙享背屏 AI 桌宠 · 通用独立版服务已启动 (v2.1.4)")
+    print("  小米妙享背屏 AI 桌宠 · 通用独立版服务已启动 (v2.1.5)")
     print("=" * 64)
     print(f"  电脑控制台/预览 : {console_url}")
     print(f"  手机局域网直连  : {phone_url}")

@@ -59,7 +59,11 @@ public class MainActivity extends Activity implements ShizukuBridge.Listener, Di
     private boolean syncingSwitches = false;
     private List<LanDiscovery.DiscoveredHost> lastHosts;
     private AppUpdater.UpdateInfo pendingUpdate;
-    private long lastAutoUpdateCheckAt = 0L;
+    private long lastAutoUpdateCheckAt = -1L;
+    private int updateCheckSequence;
+    private int lastAppliedUpdateCheck;
+    private boolean manualUpdateCheckInFlight;
+    private int projectionRequest;
 
     // Non-stacking, rate-limited Toast state
     private Toast activeToast;
@@ -99,10 +103,17 @@ public class MainActivity extends Activity implements ShizukuBridge.Listener, Di
     @Override
     protected void onResume() {
         super.onResume();
+        AppUpdater.onActivityResumed(this);
         ShizukuBridge.requestBinderFromManager(this);
         ShizukuBridge.captureOfficialRearRotation(this, ShizukuBridge.detectRearDisplayId(this));
         refreshStatusUi();
         checkForUpdate(false, false);
+    }
+
+    @Override
+    protected void onPause() {
+        AppUpdater.onActivityPaused();
+        super.onPause();
     }
 
     @Override
@@ -395,6 +406,7 @@ public class MainActivity extends Activity implements ShizukuBridge.Listener, Di
         srLp.bottomMargin = dp(12);
         stopRearBtn.setLayoutParams(srLp);
         stopRearBtn.setOnClickListener(v -> {
+            projectionRequest++;
             if (RearGuardService.isRunning) {
                 toggleGuard(false);
                 if (guardSwitch != null) {
@@ -592,6 +604,7 @@ public class MainActivity extends Activity implements ShizukuBridge.Listener, Di
             return;
         }
         savePrefs();
+        int request = ++projectionRequest;
         int did = ShizukuBridge.detectRearDisplayId(this);
         if (rearBtn != null) {
             rearBtn.setEnabled(false);
@@ -601,6 +614,10 @@ public class MainActivity extends Activity implements ShizukuBridge.Listener, Di
             if (rearBtn != null) {
                 rearBtn.setEnabled(true);
                 rearBtn.setText("一键投到妙享背屏");
+            }
+            if (request != projectionRequest) return;
+            if (ok && !RearGuardService.isRunning && !isFinishing() && !isDestroyed()) {
+                toggleGuard(true);
             }
             showToast(detail);
         });
@@ -631,18 +648,27 @@ public class MainActivity extends Activity implements ShizukuBridge.Listener, Di
 
     private void checkForUpdate(boolean manual, boolean bypassThrottle) {
         long now = SystemClock.uptimeMillis();
-        if (!manual && !bypassThrottle && (now - lastAutoUpdateCheckAt) < 15000L) {
-            return;
+        if (manual && manualUpdateCheckInFlight) return;
+        if (!manual && !bypassThrottle && lastAutoUpdateCheckAt >= 0
+                && now - lastAutoUpdateCheckAt < 600000L) return;
+        if (manual) {
+            manualUpdateCheckInFlight = true;
+            showToast("正在检查新版本...");
+        } else {
+            lastAutoUpdateCheckAt = now;
         }
-        lastAutoUpdateCheckAt = now;
-        if (manual) showToast("正在检查新版本...");
+        int sequence = ++updateCheckSequence;
         String u = urlInput != null ? urlInput.getText().toString().trim() : "";
         String baseUrl = u.isEmpty() ? "" : currentUrl();
-        AppUpdater.checkUpdateAsync(this, baseUrl, info -> {
+        AppUpdater.checkUpdateAsync(this, baseUrl, manual, info -> {
+            if (manual) manualUpdateCheckInFlight = false;
+            if (isDestroyed() || isFinishing()) return;
             if (!info.error.isEmpty()) {
                 if (manual) showToast("检查更新失败：" + info.error);
                 return;
             }
+            if (sequence < lastAppliedUpdateCheck || AppUpdater.isInstalling(getPackageName())) return;
+            lastAppliedUpdateCheck = sequence;
             if (info.hasUpdate) {
                 pendingUpdate = info;
                 updateBannerBtn.setText("✨ 发现新版本 v" + info.remoteVersionName + " · 点击立即更新");
@@ -701,7 +727,7 @@ public class MainActivity extends Activity implements ShizukuBridge.Listener, Di
             while (base.endsWith("/")) base = base.substring(0, base.length() - 1);
             String localShizukuUrl = base + "/download/Shizuku.apk";
             shizukuActionBtn.setEnabled(false);
-            AppUpdater.installExternalApkAsync(this, localShizukuUrl, "moe.shizuku.privileged.api", "Shizuku", new AppUpdater.InstallCallback() {
+            AppUpdater.installExternalApkAsync(this, localShizukuUrl, "moe.shizuku.privileged.api", new AppUpdater.InstallCallback() {
                 @Override
                 public void onProgress(String statusText) {
                     shizukuActionBtn.setText(statusText);
@@ -784,12 +810,17 @@ public class MainActivity extends Activity implements ShizukuBridge.Listener, Di
             svc.putExtra("url", currentUrl());
             svc.putExtra("display_id", ShizukuBridge.detectRearDisplayId(this));
             svc.putExtra("eco_facedown", prefs.getBoolean("eco_facedown", true));
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            syncingSwitches = true;
+            try {
                 startForegroundService(svc);
-            } else {
-                startService(svc);
+                guardSwitch.setChecked(true);
+            } catch (IllegalStateException | SecurityException e) {
+                guardSwitch.setChecked(false);
+                DiagLog.log("Guard", "启动守护失败 " + e);
+                showToast("系统暂时无法开启守护，请回到本页手动开启。");
+            } finally {
+                syncingSwitches = false;
             }
-            showToast("已开启守护模式");
         } else {
             svc.setAction(RearGuardService.ACTION_STOP);
             startService(svc);
@@ -805,7 +836,9 @@ public class MainActivity extends Activity implements ShizukuBridge.Listener, Di
         if (!installed) {
             shizukuStatusText.setText("● Shizuku：未安装");
             shizukuStatusText.setTextColor(Color.parseColor("#FF8C9A"));
-            shizukuActionBtn.setText("下载安装 Shizuku");
+            if (!AppUpdater.isInstalling("moe.shizuku.privileged.api")) {
+                shizukuActionBtn.setText("下载安装 Shizuku");
+            }
             shizukuActionBtn.setVisibility(View.VISIBLE);
             openShizukuBtn.setVisibility(View.GONE);
             shizukuGuideToggle.setVisibility(View.VISIBLE);

@@ -25,6 +25,7 @@ public class UpdateInstallReceiver extends BroadcastReceiver {
         String msg = intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE);
 
         if (status == PackageInstaller.STATUS_PENDING_USER_ACTION) {
+            if (!AppUpdater.mayConfirmInstall(context, sessionId)) return;
             Intent confirm = intent.getParcelableExtra(Intent.EXTRA_INTENT);
             try {
                 if (confirm == null) throw new IllegalStateException("缺少系统确认 Intent");
@@ -43,16 +44,15 @@ public class UpdateInstallReceiver extends BroadcastReceiver {
                 boolean handled = AppUpdater.finishInstall(sessionId, false, detail);
                 try {
                     context.getPackageManager().getPackageInstaller().abandonSession(sessionId);
-                } catch (Throwable ignored) {}
+                } catch (RuntimeException ignored) {}
                 if (!handled) Toast.makeText(context, detail, Toast.LENGTH_LONG).show();
             }
             return;
         }
 
         boolean ok = status == PackageInstaller.STATUS_SUCCESS;
-        String detail = ok ? "安装成功" : "安装未完成 (status=" + status
-                + (msg != null ? ", " + msg : "") + ")";
-        DiagLog.log("Update", detail);
+        String detail = AppUpdater.installStatusMessage(status);
+        DiagLog.log("Update", "系统安装状态 " + status + " " + msg);
         if (!AppUpdater.finishInstall(sessionId, ok, detail)) {
             Toast.makeText(context, detail, ok ? Toast.LENGTH_SHORT : Toast.LENGTH_LONG).show();
         }

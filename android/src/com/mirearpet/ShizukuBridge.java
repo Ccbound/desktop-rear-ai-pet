@@ -319,6 +319,23 @@ public final class ShizukuBridge {
         return false;
     }
 
+    static void requestGuardBinder(Context ctx, Runnable complete) {
+        Context app = ctx.getApplicationContext();
+        DAEMON_EXEC.execute(() -> {
+            try {
+                requestBinderFromManager(app);
+            } finally {
+                MAIN.post(complete);
+            }
+        });
+    }
+
+    static boolean frontIsOffAndLocked(Context ctx) {
+        android.app.KeyguardManager keyguard = ctx.getSystemService(android.app.KeyguardManager.class);
+        return getDisplayState(ctx, Display.DEFAULT_DISPLAY) == Display.STATE_OFF
+                && keyguard != null && keyguard.isKeyguardLocked();
+    }
+
     public static String requestPermission(Context ctx) {
         if (!isBinderAlive()) {
             requestBinderFromManager(ctx);
@@ -458,7 +475,17 @@ public final class ShizukuBridge {
             }
         });
         try {
-            return work.get(timeoutMs, TimeUnit.MILLISECONDS);
+            long deadline = SystemClock.elapsedRealtime() + timeoutMs;
+            while (allowed.getAsBoolean()) {
+                long remaining = deadline - SystemClock.elapsedRealtime();
+                if (remaining <= 0) throw new TimeoutException();
+                try {
+                    return work.get(Math.min(remaining, 200L), TimeUnit.MILLISECONDS);
+                } catch (TimeoutException e) {
+                    if (SystemClock.elapsedRealtime() >= deadline) throw e;
+                }
+            }
+            return new ShellResult(false, -1, "守护状态已变更");
         } catch (TimeoutException e) {
             return new ShellResult(false, -1, "Shizuku 命令超时 (" + timeoutMs + " ms)");
         } catch (InterruptedException e) {
@@ -672,8 +699,21 @@ public final class ShizukuBridge {
      */
     public static void guardRepinOnRearDisplay(Context ctx, String url, int displayId, long guardGen,
                                               boolean force, LaunchCallback cb) {
+        runRearGuard(ctx, url, displayId, guardGen, force, "guard_repin", cb);
+    }
+
+    static void recoverRearDisplay(Context ctx, String url, int displayId, long guardGen,
+                                   boolean force, boolean rebuild, LaunchCallback cb) {
+        runRearGuard(ctx, url, displayId, guardGen, force, rebuild ? "guard_rebuild" : "guard_start", cb);
+    }
+
+    private static void runRearGuard(Context ctx, String url, int displayId, long guardGen,
+                                     boolean force, String mode, LaunchCallback cb) {
         final Context app = ctx.getApplicationContext();
-        BooleanSupplier allowed = () -> force || RearGuardService.canAutoGuardRun(guardGen);
+        boolean rebuild = "guard_rebuild".equals(mode);
+        BooleanSupplier allowed = () -> displayId == 1 && !isProjectionInFlight()
+                && RearGuardService.canGuardRun(guardGen, force)
+                && (!rebuild || frontIsOffAndLocked(app));
         EXEC.execute(() -> {
             if (!allowed.getAsBoolean()) {
                 postCallback(cb, false, "守护状态已变更");
@@ -689,9 +729,10 @@ public final class ShizukuBridge {
             String apkPath = app.getApplicationInfo().sourceDir;
             String[] helperCmd = new String[]{
                     "sh", "-c",
-                    "CLASSPATH=\"$1\" exec /system/bin/app_process /system/bin com.mirearpet.RearShellHelper guard_repin \"$2\" \"$3\" \"$4\"",
+                    "CLASSPATH=\"$1\" exec /system/bin/app_process /system/bin com.mirearpet.RearShellHelper \"$2\" \"$3\" \"$4\" \"$5\"",
                     "_",
                     apkPath,
+                    mode,
                     app.getPackageName(),
                     String.valueOf(displayId),
                     url
@@ -699,7 +740,7 @@ public final class ShizukuBridge {
             ShellResult res = runShellSync(helperCmd, 12000L, allowed);
             String out = res.output == null ? "" : res.output.trim();
             if (!out.contains("OK:already_on_rear")) {
-                DiagLog.log("Guard", "guard_repin exit=" + res.exitCode + " " + out);
+                DiagLog.log("Guard", mode + " exit=" + res.exitCode + " " + out);
             }
             postCallback(cb, res.ok && out.contains("OK:"), out);
         });
@@ -776,6 +817,7 @@ public final class ShizukuBridge {
     }
 
     private static void startRearKeepAliveInternal(Context app, int displayId) {
+        if (displayId != 1) return;
         BinderConnection c = connection;
         if (app == null || c == null || !c.binder.isBinderAlive() || !isPermissionGranted() || !isCurrent(c)) return;
         lastKeepAliveStartAt = SystemClock.elapsedRealtime();
@@ -825,7 +867,17 @@ public final class ShizukuBridge {
     private static void readKeepAlive(KeepAliveHandle handle) {
         try (BufferedReader reader = new BufferedReader(new InputStreamReader(handle.stdoutStream, StandardCharsets.UTF_8))) {
             String line;
-            while ((line = reader.readLine()) != null) DiagLog.log("KeepAlive", line);
+            while ((line = reader.readLine()) != null) {
+                DiagLog.log("KeepAlive", line);
+                boolean acquired = line.contains("rear_wakelock=ACQUIRED") || line.contains("rear_wakelock=RESUMED");
+                boolean failed = line.contains("WAKELOCK:NO_MATCH") || line.contains("rear_wakelock=ERR")
+                        || line.contains("rear_wakelock_resume_err");
+                if (acquired || failed) {
+                    DAEMON_EXEC.execute(() -> {
+                        if (keepAlive == handle) RearGuardService.reportWakeLock(acquired);
+                    });
+                }
+            }
         } catch (Exception ignored) {
         } finally {
             DAEMON_EXEC.execute(() -> {

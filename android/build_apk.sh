@@ -96,4 +96,5 @@ fi
 
 "$BUILD_TOOLS/apksigner" verify --verbose "$DIST_DIR/MiRearPet.apk" | head -n 6
 ls -lh "$DIST_DIR/MiRearPet.apk"
+shasum -a 256 "$DIST_DIR/MiRearPet.apk"
 echo "DONE: $DIST_DIR/MiRearPet.apk"

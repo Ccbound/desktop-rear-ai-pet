@@ -13,41 +13,37 @@ import android.net.Uri;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
+import android.content.SharedPreferences;
 import android.provider.Settings;
 
-import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileOutputStream;
+import java.io.FileInputStream;
+import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
-import java.net.HttpURLConnection;
+import java.net.SocketTimeoutException;
+import java.net.UnknownHostException;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.Arrays;
-import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.Locale;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
-/**
- * Dual-source OTA updater (LAN PC + GitHub Releases with China mirror fallbacks):
- * 1) Checks local PC server GET <pc_url>/api/info (instant LAN updates)
- * 2) Checks GitHub Releases API for nzz0991999-ai/xiaomi-rear-ai-pet (strictly matching online MiRearPet APK)
- * 3) Verifies the APK identity and update metadata before committing a PackageInstaller session.
- */
 public final class AppUpdater {
-    private static final String GITHUB_LATEST_RELEASE_API =
-            "https://api.github.com/repos/nzz0991999-ai/xiaomi-rear-ai-pet/releases/latest";
-    private static final String[] DOWNLOAD_MIRROR_PREFIXES = new String[]{
-            "",
-            "https://ghfast.top/",
-            "https://gh-proxy.com/"
-    };
+    private static final String REPO = "nzz0991999-ai/xiaomi-rear-ai-pet";
+    private static final String VERSION_URL = "https://raw.githubusercontent.com/" + REPO + "/main/version.json";
+    private static final String VERSION_CDN = "https://cdn.jsdelivr.net/gh/" + REPO + "@main/version.json";
+    private static final String RELEASE_URL = "https://github.com/" + REPO + "/releases/download/";
+    private static final int MIN_DOWNLOAD_BYTES = 16 * 1024;
+    private static final int MAX_METADATA_BYTES = 64 * 1024;
+    private static final long INSTALL_TIMEOUT_MS = 60000L;
     private static final String SHIZUKU_PACKAGE = "moe.shizuku.privileged.api";
     private static final String SHIZUKU_CERT_SHA256 =
             "268b5590e868fb08bae7e0ac413564cd1ff88f5ccff74af9dbd0dc918e30db30";
@@ -88,36 +84,116 @@ public final class AppUpdater {
         void onDone(boolean ok, String detail);
     }
 
+
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
-    private static final ExecutorService EXEC = Executors.newSingleThreadExecutor();
+    private static final ExecutorService AUTO = Executors.newSingleThreadExecutor();
+    private static final ExecutorService MANUAL = Executors.newSingleThreadExecutor();
+    private static final ExecutorService INSTALL = Executors.newSingleThreadExecutor();
+    private static final ConcurrentHashMap<String, Installation> INSTALLING_PACKAGES = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<Integer, Installation> INSTALL_SESSIONS = new ConcurrentHashMap<>();
 
-    private static final ConcurrentHashMap<Integer, InstallCallback> INSTALL_CALLBACKS = new ConcurrentHashMap<>();
-    private static final Set<String> INSTALLING_PACKAGES = ConcurrentHashMap.newKeySet();
-    private static final Set<Integer> PENDING_CONFIRMATIONS = ConcurrentHashMap.newKeySet();
-
-    static void reportInstallProgress(int sessionId, String text) {
-        InstallCallback callback = INSTALL_CALLBACKS.get(sessionId);
-        if (callback == null) return;
-        PENDING_CONFIRMATIONS.add(sessionId);
-        callback.onProgress(text);
+    static final class ValidationException extends IOException {
+        ValidationException(String message) { super(message); }
     }
 
-    static boolean finishInstall(int sessionId, boolean ok, String detail) {
-        PENDING_CONFIRMATIONS.remove(sessionId);
-        InstallCallback callback = INSTALL_CALLBACKS.remove(sessionId);
-        if (callback == null) return false;
-        MAIN.post(() -> callback.onDone(ok, detail));
+    private static final class Installation {
+        final String target;
+        final InstallCallback callback;
+        final long startedAt = SystemClock.elapsedRealtime();
+        volatile long committedAt;
+        volatile int sessionId = -1;
+        volatile boolean waitingPermission;
+        volatile boolean permissionPaused;
+        volatile boolean confirmed;
+        long progressAt;
+        long reportedBytes;
+        Runnable timeout;
+        volatile Runnable resume;
+
+        Installation(String target, InstallCallback callback) {
+            this.target = target;
+            this.callback = callback;
+        }
+
+        boolean current() { return INSTALLING_PACKAGES.get(target) == this; }
+
+        void finish(boolean ok, String detail) {
+            if (!INSTALLING_PACKAGES.remove(target, this)) return;
+            if (sessionId >= 0) INSTALL_SESSIONS.remove(sessionId, this);
+            if (timeout != null) MAIN.removeCallbacks(timeout);
+            callback.onDone(ok, detail);
+        }
+
+        void progress(String detail) {
+            MAIN.post(() -> {
+                if (current() && !confirmed) callback.onProgress(detail);
+            });
+        }
+
+        synchronized void bytes(long received, long length) {
+            long now = SystemClock.elapsedRealtime();
+            if (received <= reportedBytes || (progressAt != 0 && now - progressAt < 180 && received != length)) return;
+            reportedBytes = received;
+            progressAt = now;
+            String size = Math.max(1, received / 1024) + " KB";
+            progress(length > 0 ? "正在下载 " + Math.min(100, received * 100 / length) + "% (" + size + ")"
+                    : "正在下载 " + size);
+        }
+    }
+
+    static boolean reportInstallProgress(int sessionId, String detail) {
+        Installation installation = INSTALL_SESSIONS.get(sessionId);
+        if (installation == null) return false;
+        installation.confirmed = true;
+        installation.callback.onProgress(detail);
         return true;
     }
 
-    private static String sha256(byte[] data) throws Exception {
-        byte[] hash = MessageDigest.getInstance("SHA-256").digest(data);
-        StringBuilder hex = new StringBuilder(hash.length * 2);
-        for (byte b : hash) {
-            hex.append(Character.forDigit((b & 0xff) >>> 4, 16));
-            hex.append(Character.forDigit(b & 0xf, 16));
+    static boolean finishInstall(int sessionId, boolean ok, String detail) {
+        Installation installation = INSTALL_SESSIONS.get(sessionId);
+        if (installation == null) return false;
+        installation.finish(ok, detail);
+        return true;
+    }
+
+    static boolean mayConfirmInstall(Context context, int sessionId) {
+        Installation installation = INSTALL_SESSIONS.get(sessionId);
+        if (installation != null) return installation.current() && !installation.confirmed;
+        return context.getPackageManager().getPackageInstaller().getSessionInfo(sessionId) != null;
+    }
+
+    static String installStatusMessage(int status) {
+        switch (status) {
+            case PackageInstaller.STATUS_SUCCESS:
+                return "安装成功";
+            case PackageInstaller.STATUS_FAILURE_CONFLICT:
+                return "安装包与手机上的应用签名不一致或发生冲突，请从原有渠道获取同签名版本。";
+            case PackageInstaller.STATUS_FAILURE_ABORTED:
+                return "系统安装已取消，想继续时请再点一次安装。";
+            case PackageInstaller.STATUS_FAILURE_BLOCKED:
+                return "系统安全设置阻止了安装，请按手机提示检查纯净模式和本应用的安装权限，再重试。";
+            case PackageInstaller.STATUS_FAILURE_STORAGE:
+                return "手机存储空间不足，请释放空间后重试。";
+            case PackageInstaller.STATUS_FAILURE_INCOMPATIBLE:
+                return "安装包与当前手机系统不兼容，请检查系统版本。";
+            case PackageInstaller.STATUS_FAILURE_INVALID:
+                return "系统无法验证安装包，请重新检查更新并获取官方安装包。";
+            default:
+                return "系统未完成安装，请回到应用重试，并留意系统的提示。";
         }
-        return hex.toString();
+    }
+
+    private static String requestError(Exception error) {
+        String message = error.getMessage();
+        if (error instanceof ValidationException) return message;
+        if (error instanceof SocketTimeoutException) return "连接或下载超时，请切换网络后重试。";
+        if (error instanceof UnknownHostException) return "无法找到下载服务器，请检查网络连接和 DNS 设置。";
+        if (error instanceof javax.net.ssl.SSLException) return "安全连接失败，请检查手机日期和时间，或切换网络重试。";
+        if (message != null && message.contains("HTTP 404")) return "找不到下载文件（HTTP 404），请等发布完成后重试。";
+        if (message != null && (message.contains("ENOSPC") || message.contains("No space left"))) {
+            return installStatusMessage(PackageInstaller.STATUS_FAILURE_STORAGE);
+        }
+        return "连接或读取文件失败，请检查 Wi-Fi 或移动网络后重试。";
     }
 
     private AppUpdater() {}
@@ -176,18 +252,6 @@ public final class AppUpdater {
         }
     }
 
-    private static boolean isGitHubUrl(String url) {
-        if (url == null) return false;
-        String lower = url.toLowerCase(Locale.US);
-        return lower.startsWith("https://github.com/")
-                || lower.startsWith("https://raw.githubusercontent.com/")
-                || lower.startsWith("https://objects.githubusercontent.com/");
-    }
-
-    private static boolean isValidApkPayload(byte[] bytes) {
-        return bytes != null && bytes.length >= 16384 && bytes[0] == 'P' && bytes[1] == 'K';
-    }
-
     private static Signature[] extractSignatures(PackageInfo pi) {
         if (pi == null) return null;
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && pi.signingInfo != null) {
@@ -213,322 +277,339 @@ public final class AppUpdater {
         return false;
     }
 
-    /**
-     * Validates a downloaded APK payload using Android's own PackageManager archive parser:
-     * - Verifies ZIP/PK header and full APK structure
-     * - Verifies target package name matches
-     * - Pins the official Shizuku signing certificate
-     * - For self-updates, verifies the advertised hash, version and installed signer
-     */
-    private static String verifyApkCandidate(Context app, byte[] candidate, String targetPackage, UpdateInfo expected) {
-        if (!isValidApkPayload(candidate)) {
-            return "安装包头部校验异常（大小=" + (candidate != null ? candidate.length : 0) + "B）";
+    private static String hex(byte[] hash) {
+        StringBuilder output = new StringBuilder(hash.length * 2);
+        for (byte b : hash) {
+            output.append(Character.forDigit((b & 0xff) >>> 4, 16));
+            output.append(Character.forDigit(b & 0xf, 16));
         }
-        File tmp = null;
+        return output.toString();
+    }
+
+    private static SharedPreferences state(Context app) {
+        return app.getSharedPreferences("ota_update", Context.MODE_PRIVATE);
+    }
+
+    private static JSONObject readMetadata(UpdateTransport.Request req, InputStream in, long length) throws Exception {
+        if (length > MAX_METADATA_BYTES) throw new ValidationException("版本信息太大，请稍后重试。");
+        ByteArrayOutputStream output = new ByteArrayOutputStream();
+        byte[] buffer = new byte[4096];
+        int count;
+        while ((count = req.read(in, buffer)) != -1) {
+            if (output.size() + count > MAX_METADATA_BYTES) throw new ValidationException("版本信息太大，请稍后重试。");
+            output.write(buffer, 0, count);
+        }
         try {
-            if (expected != null && !expected.remoteSha256.isEmpty()
-                    && !expected.remoteSha256.equals(sha256(candidate))) {
-                return "APK SHA-256 校验失败，请重新检查更新";
-            }
-            tmp = File.createTempFile("ota_verify_", ".apk", app.getCacheDir());
-            try (FileOutputStream fos = new FileOutputStream(tmp)) {
-                fos.write(candidate);
-            }
-            PackageManager pm = app.getPackageManager();
-            int flags = Build.VERSION.SDK_INT >= Build.VERSION_CODES.P
-                    ? PackageManager.GET_SIGNING_CERTIFICATES
-                    : PackageManager.GET_SIGNATURES;
-            PackageInfo archive = pm.getPackageArchiveInfo(tmp.getAbsolutePath(), flags);
-            if (archive == null || archive.packageName == null) {
-                return "APK 解析失败（文件损坏或非有效安装包）";
-            }
-            if (targetPackage != null && !targetPackage.isEmpty() && !targetPackage.equals(archive.packageName)) {
-                return "包名不匹配（期望=" + targetPackage + "，实际=" + archive.packageName + "）";
-            }
-            if (SHIZUKU_PACKAGE.equals(targetPackage)) {
-                Signature[] archiveSignatures = extractSignatures(archive);
-                if (archiveSignatures != null) {
-                    for (Signature certificate : archiveSignatures) {
-                        if (certificate != null && SHIZUKU_CERT_SHA256.equals(sha256(certificate.toByteArray()))) {
-                            return null;
-                        }
-                    }
-                }
-                return "Shizuku 签名校验失败，安装包未通过官方 Rikka 证书验证";
-            }
-            if (app.getPackageName().equals(targetPackage)) {
-                long localVc = getLocalVersionCode(app);
-                long archiveVc = Build.VERSION.SDK_INT >= Build.VERSION_CODES.P
-                        ? archive.getLongVersionCode()
-                        : archive.versionCode;
-                long expectedVc = expected != null ? expected.remoteVersionCode : 0;
-                String expectedVn = expected != null ? expected.remoteVersionName : "";
-                if (expectedVc > 0) {
-                    if (archiveVc != expectedVc || archiveVc <= localVc) {
-                        return "安装包版本号不符（期望 code=" + expectedVc + "，实际=" + archiveVc
-                                + "，当前=" + localVc + "）";
-                    }
-                } else {
-                    if (archiveVc < localVc) {
-                        return "安装包版本过旧（code=" + archiveVc + " < " + localVc + "）";
-                    }
-                    if (!expectedVn.isEmpty() && (archive.versionName == null
-                            || compareSemver(archive.versionName, expectedVn) < 0)) {
-                        return "版本号不符（期望>=" + expectedVn + "，实际=" + archive.versionName + "）";
-                    }
-                }
-                PackageInfo installed = pm.getPackageInfo(app.getPackageName(), flags);
-                Signature[] instSigs = extractSignatures(installed);
-                Signature[] archSigs = extractSignatures(archive);
-                if (!signaturesOverlap(instSigs, archSigs)) {
-                    return "APK 签名证书与当前应用不一致，已拒绝";
-                }
-            }
-            return null;
-        } catch (Throwable t) {
-            return "APK 校验异常: " + t.getMessage();
-        } finally {
-            if (tmp != null) {
-                //noinspection ResultOfMethodCallIgnored
-                tmp.delete();
-            }
+            return new JSONObject(output.toString(StandardCharsets.UTF_8.name()));
+        } catch (org.json.JSONException e) {
+            throw new ValidationException("更新服务器返回的版本信息无效，请稍后重试。");
         }
     }
 
-    public static void checkUpdateAsync(Context ctx, String baseUrl, CheckCallback cb) {
-        final Context app = ctx.getApplicationContext();
-        final String base = normalizeBase(baseUrl);
-        final long localVc = getLocalVersionCode(app);
-        final String localVn = getLocalVersionName(app);
+    private static String validatedSha(String sha) throws ValidationException {
+        if (!sha.isEmpty() && !sha.matches("[0-9a-fA-F]{64}")) {
+            throw new ValidationException("更新服务器返回的 SHA-256 无效，请稍后重试。");
+        }
+        return sha;
+    }
 
-        EXEC.execute(() -> {
-            UpdateInfo best = null;
-            String lastErr = "";
-
-            // 1) Check local LAN PC server first (fastest, works offline)
-            if (base.startsWith("http://") || base.startsWith("https://")) {
-                try {
-                    byte[] body = httpGetFollowRedirects(base + "/api/info", 2200, 2200, localVn);
-                    JSONObject json = new JSONObject(new String(body, StandardCharsets.UTF_8));
-                    boolean apkAvailable = json.optBoolean("apk_available", false);
-                    long remoteVc = json.optLong("apk_version_code", 0);
-                    String remoteVn = json.optString("apk_version_name", "");
-                    boolean hasUpdate = apkAvailable && (remoteVc > 0 ? remoteVc > localVc : compareSemver(remoteVn, localVn) > 0);
-                    best = new UpdateInfo(hasUpdate, localVc, localVn, remoteVc, remoteVn, json.optString("apk_sha256", ""),
-                            base + "/download/MiRearPet.apk", "lan", "");
-                } catch (Throwable t) {
-                    lastErr = String.valueOf(t.getMessage());
-                }
-            }
-
-            // 2) Also check GitHub Releases so viewers always get author's latest release automatically!
-            if (best == null || !best.hasUpdate) {
-                try {
-                    byte[] body = httpGetFollowRedirects(GITHUB_LATEST_RELEASE_API, 3500, 4500, localVn);
-                    JSONObject rel = new JSONObject(new String(body, StandardCharsets.UTF_8));
-                    String tag = rel.optString("tag_name", "").replaceFirst("^[vV]", "");
-                    String apkDownloadUrl = "";
-                    JSONArray assets = rel.optJSONArray("assets");
-                    if (assets != null) {
-                        for (int i = 0; i < assets.length(); i++) {
-                            JSONObject a = assets.optJSONObject(i);
-                            if (a == null) continue;
-                            String name = a.optString("name", "");
-                            String lower = name.toLowerCase(Locale.US);
-                            if (lower.endsWith(".apk")
-                                    && lower.contains("mirearpet")
-                                    && !lower.contains("offline")) {
-                                apkDownloadUrl = a.optString("browser_download_url", "");
-                                break;
-                            }
-                        }
-                    }
-                    if (!tag.isEmpty() && !apkDownloadUrl.isEmpty() && compareSemver(tag, localVn) > 0) {
-                        best = new UpdateInfo(true, localVc, localVn, 0, tag, "",
-                                apkDownloadUrl, "github", "");
-                    } else if (best == null && !tag.isEmpty()) {
-                        best = new UpdateInfo(false, localVc, localVn, 0, tag, "", apkDownloadUrl, "github", "");
-                    }
-                } catch (Throwable t) {
-                    if (lastErr.isEmpty()) lastErr = String.valueOf(t.getMessage());
-                }
-            }
-
-            final UpdateInfo finalInfo = best != null
-                    ? best
-                    : new UpdateInfo(false, localVc, localVn, 0, "", "", "", "", lastErr);
-            MAIN.post(() -> cb.onResult(finalInfo));
+    public static void checkUpdateAsync(Context ctx, String baseUrl, boolean manual, CheckCallback cb) {
+        Context app = ctx.getApplicationContext();
+        String base = normalizeBase(baseUrl);
+        long localVc = getLocalVersionCode(app);
+        String localVn = getLocalVersionName(app);
+        (manual ? MANUAL : AUTO).execute(() -> {
+            UpdateInfo info = checkUpdate(app, base, localVc, localVn);
+            MAIN.post(() -> cb.onResult(info));
         });
+    }
+
+    private static UpdateInfo checkUpdate(Context app, String base, long localVc, String localVn) {
+        if (base.startsWith("http://") || base.startsWith("https://")) {
+            try {
+                JSONObject json = UpdateTransport.fetch(base + "/api/info", true, localVn, AppUpdater::readMetadata, ignored -> {});
+                long remoteVc = json.optLong("apk_version_code", 0);
+                String remoteVn = json.optString("apk_version_name", "");
+                if (json.optBoolean("apk_available") && (remoteVc > 0 ? remoteVc > localVc
+                        : compareSemver(remoteVn, localVn) > 0)) {
+                    return new UpdateInfo(true, localVc, localVn, remoteVc, remoteVn,
+                            validatedSha(json.optString("apk_sha256")), base + "/download/MiRearPet.apk", "lan", "");
+                }
+            } catch (Exception e) {
+                DiagLog.log("Update", "局域网检查失败 " + e.getMessage());
+            }
+        }
+
+        try {
+            return UpdateTransport.race(state(app), VERSION_URL, VERSION_CDN, true, localVn, (req, in, length) -> {
+                JSONObject json = readMetadata(req, in, length);
+                long remoteVc = json.optLong("version_code");
+                String remoteVn = json.optString("version_name");
+                String apkUrl = json.optString("apk_url");
+                if (remoteVc <= 0 || !remoteVn.matches("[0-9]+(?:\\.[0-9]+){1,3}")
+                        || !apkUrl.equals(RELEASE_URL + "v" + remoteVn + "/MiRearPet.apk")) {
+                    throw new ValidationException("更新服务器返回的版本或下载地址无效，请稍后重试。");
+                }
+                return new UpdateInfo(remoteVc > localVc, localVc, localVn, remoteVc, remoteVn,
+                        validatedSha(json.optString("apk_sha256")), apkUrl, "github", "");
+            }, ignored -> {});
+        } catch (Exception e) {
+            return new UpdateInfo(false, localVc, localVn, 0, "", "", "", "", requestError(e));
+        }
+    }
+
+    public static boolean isInstalling(String target) {
+        return INSTALLING_PACKAGES.containsKey(target);
+    }
+
+    public static void onActivityPaused() {
+        for (Installation install : INSTALLING_PACKAGES.values()) {
+            if (install.waitingPermission) install.permissionPaused = true;
+        }
+    }
+
+    public static void onActivityResumed(Activity activity) {
+        PackageInstaller installer = activity.getPackageManager().getPackageInstaller();
+        java.util.List<PackageInstaller.SessionInfo> sessions = installer.getMySessions();
+        long now = SystemClock.elapsedRealtime();
+        for (Installation install : INSTALLING_PACKAGES.values()) {
+            if (install.waitingPermission && install.permissionPaused) {
+                install.waitingPermission = false;
+                if (activity.getPackageManager().canRequestPackageInstalls()) {
+                    INSTALL.execute(install.resume);
+                } else {
+                    install.finish(false, "请开启「允许来自此来源的应用」，然后再点一次安装。");
+                }
+            } else if (install.committedAt != 0) {
+                boolean hasSession = false;
+                for (PackageInstaller.SessionInfo session : sessions) {
+                    // A committed session waiting for confirmation can be closed by the writer and report isActive=false.
+                    if (session.getSessionId() == install.sessionId && install.target.equals(session.getAppPackageName())) {
+                        hasSession = true;
+                        break;
+                    }
+                }
+                if (!hasSession || now - install.committedAt >= INSTALL_TIMEOUT_MS) {
+                    if (hasSession) {
+                        int id = install.sessionId;
+                        INSTALL.execute(() -> abandon(installer, id));
+                    }
+                    install.finish(false, "系统安装已结束或未完成，可以重新点击安装。");
+                }
+            }
+        }
     }
 
     public static void downloadAndInstallAsync(Activity activity, UpdateInfo info, InstallCallback cb) {
-        installApkFromUrlAsync(activity, info.apkUrl, activity.getPackageName(), "v" + info.remoteVersionName, info, cb);
+        installApkFromUrlAsync(activity, info.apkUrl, activity.getPackageName(), info, cb);
     }
 
-    public static void installExternalApkAsync(Activity activity, String apkUrl, String targetPackage, String label, InstallCallback cb) {
-        installApkFromUrlAsync(activity, apkUrl, targetPackage, label, null, cb);
+    public static void installExternalApkAsync(Activity activity, String apkUrl, String targetPackage, InstallCallback cb) {
+        installApkFromUrlAsync(activity, apkUrl, targetPackage, null, cb);
     }
 
-    private static void installApkFromUrlAsync(Activity activity, String apkUrl, String targetPackage, String label,
-                                               UpdateInfo expected, InstallCallback cb) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            if (!activity.getPackageManager().canRequestPackageInstalls()) {
-                try {
-                    Intent permIntent = new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
-                            Uri.parse("package:" + activity.getPackageName()));
-                    activity.startActivity(permIntent);
-                } catch (Throwable ignored) {}
-                cb.onDone(false, "请先开启「允许来自此来源的应用」，返回后再点一次即可安装");
-                return;
-            }
-        }
-
-        if (!INSTALLING_PACKAGES.add(targetPackage)) {
-            cb.onDone(false, "此应用已有安装请求，请先完成系统安装确认");
+    private static void installApkFromUrlAsync(Activity activity, String url, String target, UpdateInfo expected,
+                                               InstallCallback cb) {
+        Installation install = new Installation(target, cb);
+        if (INSTALLING_PACKAGES.putIfAbsent(target, install) != null) {
+            cb.onDone(false, "已有安装请求，请先处理系统安装提示。");
             return;
         }
-        InstallCallback trackedCallback = new InstallCallback() {
-            @Override public void onProgress(String text) { cb.onProgress(text); }
-            @Override public void onDone(boolean ok, String detail) {
-                INSTALLING_PACKAGES.remove(targetPackage);
-                cb.onDone(ok, detail);
-            }
+        Context app = activity.getApplicationContext();
+        install.timeout = () -> {
+            if (!install.current()) return;
+            int id = install.sessionId;
+            install.finish(false, "安装等待超时，请回到应用重新点击安装。");
+            if (id >= 0) INSTALL.execute(() -> abandon(app.getPackageManager().getPackageInstaller(), id));
         };
-        final Context app = activity.getApplicationContext();
-        final String localVn = getLocalVersionName(app);
-        cb.onProgress("正在下载 " + label + "...");
-        DiagLog.log("Install", "下载安装包: " + apkUrl);
-
-        EXEC.execute(() -> {
-            PackageInstaller installer = null;
-            PackageInstaller.Session session = null;
-            int sessionId = -1;
-            boolean committed = false;
+        MAIN.postDelayed(install.timeout, Math.max(0, INSTALL_TIMEOUT_MS - (SystemClock.elapsedRealtime() - install.startedAt)));
+        install.progress("正在准备安装包…");
+        INSTALL.execute(() -> {
             try {
-                byte[] apkBytes = null;
-                String lastErr = "";
-                String[] prefixes = isGitHubUrl(apkUrl) ? DOWNLOAD_MIRROR_PREFIXES : new String[]{""};
-                for (int i = 0; i < prefixes.length; i++) {
-                    String prefix = prefixes[i];
-                    String tryUrl = prefix.isEmpty() ? apkUrl : (prefix + apkUrl);
-                    try {
-                        if (i > 0) {
-                            final int idx = i;
-                            MAIN.post(() -> cb.onProgress("直连超时，切换加速镜像 " + idx + " 下载中..."));
-                        }
-                        byte[] candidate = httpGetFollowRedirects(tryUrl, 5000, 20000, localVn);
-                        String verifyErr = verifyApkCandidate(app, candidate, targetPackage, expected);
-                        if (verifyErr == null) {
-                            apkBytes = candidate;
-                            DiagLog.log("Install", "下载并校验成功 size=" + candidate.length
-                                    + " via=" + (prefix.isEmpty() ? "direct" : prefix));
-                            break;
-                        }
-                        DiagLog.log("Install", "候选镜像校验失败(" + (prefix.isEmpty() ? "direct" : prefix) + "): " + verifyErr);
-                        lastErr = verifyErr;
-                    } catch (Throwable t) {
-                        lastErr = String.valueOf(t.getMessage());
-                    }
-                }
-                if (apkBytes == null) {
-                    throw new RuntimeException(lastErr.isEmpty() ? "下载失败，请检查网络" : lastErr);
-                }
-
-                final int kb = apkBytes.length / 1024;
-                MAIN.post(() -> cb.onProgress("下载完成 (" + kb + " KB)，正在拉起安装..."));
-
-                installer = app.getPackageManager().getPackageInstaller();
-                PackageInstaller.SessionParams params = new PackageInstaller.SessionParams(
-                        PackageInstaller.SessionParams.MODE_FULL_INSTALL);
-                if (targetPackage != null && !targetPackage.isEmpty()) {
-                    params.setAppPackageName(targetPackage);
-                }
-                sessionId = installer.createSession(params);
-                session = installer.openSession(sessionId);
-                try (OutputStream out = session.openWrite("package.apk", 0, apkBytes.length)) {
-                    out.write(apkBytes);
-                    session.fsync(out);
-                }
-
-                Intent callbackIntent = new Intent(app, UpdateInstallReceiver.class);
-                callbackIntent.setAction(UpdateInstallReceiver.ACTION_INSTALL_RESULT);
-                int piFlags = PendingIntent.FLAG_UPDATE_CURRENT;
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                    piFlags |= PendingIntent.FLAG_MUTABLE;
-                }
-                PendingIntent pi = PendingIntent.getBroadcast(app, sessionId, callbackIntent, piFlags);
-                INSTALL_CALLBACKS.put(sessionId, trackedCallback);
-                session.commit(pi.getIntentSender());
-                committed = true;
-                int callbackSessionId = sessionId;
+                if (!install.current()) return;
+                File apk = getCachedOrDownload(app, url, expected, install);
+                install.resume = () -> commitInstall(app, apk, install);
                 MAIN.post(() -> {
-                    if (INSTALL_CALLBACKS.containsKey(callbackSessionId)
-                            && !PENDING_CONFIRMATIONS.contains(callbackSessionId)) {
-                        trackedCallback.onProgress("已提交安装请求，等待系统确认弹窗...");
+                    if (!install.current()) return;
+                    if (activity.isDestroyed() || activity.isFinishing()) {
+                        install.finish(false, "安装包已下载，请回到应用再点一次安装。");
+                    } else if (!activity.getPackageManager().canRequestPackageInstalls()) {
+                        install.waitingPermission = true;
+                        install.callback.onProgress("请在系统设置中允许安装，返回后继续…");
+                        try {
+                            activity.startActivity(new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                                    Uri.parse("package:" + activity.getPackageName())));
+                        } catch (Exception e) {
+                            install.finish(false, "请在系统设置中允许本应用安装未知来源应用，返回后重试。");
+                        }
+                    } else {
+                        INSTALL.execute(install.resume);
                     }
                 });
-            } catch (Throwable t) {
-                INSTALL_CALLBACKS.remove(sessionId);
-                String err = "安装失败: " + t.getMessage();
-                DiagLog.log("Install", err);
-                MAIN.post(() -> trackedCallback.onDone(false, err));
-            } finally {
-                if (session != null) {
-                    try { session.close(); } catch (Throwable ignored) {}
-                }
-                if (!committed && sessionId >= 0 && installer != null) {
-                    try { installer.abandonSession(sessionId); } catch (Throwable ignored) {}
-                }
+            } catch (Exception e) {
+                DiagLog.log("Install", "获取安装包失败 " + e.getMessage());
+                MAIN.post(() -> install.finish(false, requestError(e)));
             }
         });
     }
 
-    private static byte[] httpGetFollowRedirects(String targetUrl, int connectMs, int readMs, String localVn) throws Exception {
-        URL url = new URL(targetUrl);
-        HttpURLConnection conn = null;
-        try {
-            int redirects = 0;
-            while (redirects < 6) {
-                conn = (HttpURLConnection) url.openConnection();
-                conn.setInstanceFollowRedirects(true);
-                conn.setRequestMethod("GET");
-                conn.setConnectTimeout(connectMs);
-                conn.setReadTimeout(readMs);
-                conn.setRequestProperty("Accept", "application/vnd.github+json, */*");
-                conn.setRequestProperty("User-Agent", "MiRearPet/" + localVn);
-                int code = conn.getResponseCode();
-                if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
-                    String loc = conn.getHeaderField("Location");
-                    conn.disconnect();
-                    if (loc == null || loc.isEmpty()) throw new RuntimeException("重定向地址为空");
-                    url = new URL(url, loc);
-                    redirects++;
-                    continue;
-                }
-                if (code != 200) {
-                    throw new RuntimeException("HTTP " + code);
-                }
-                return readAll(conn.getInputStream());
+    private static File getCachedOrDownload(Context app, String url, UpdateInfo expected, Installation install) throws Exception {
+        String metadata = url + "\n" + (expected == null ? "Shizuku"
+                : expected.remoteVersionCode + "\n" + expected.remoteVersionName + "\n" + expected.remoteSha256);
+        SharedPreferences state = state(app);
+        String key = "cached_apk_" + install.target;
+        File cached = new File(app.getCacheDir(), key + ".apk");
+        if (cached.isFile() && metadata.equals(state.getString(key, ""))) {
+            try {
+                verifyApk(app, cached, install.target, expected);
+                return cached;
+            } catch (Exception e) {
+                DiagLog.log("Install", "已缓存安装包失效 " + e.getMessage());
             }
-            throw new RuntimeException("重定向过多");
+        }
+        UpdateTransport.Reader<File> reader = (req, in, length) -> downloadApk(app, req, in, length, install, expected);
+        String version = getLocalVersionName(app);
+        File temp = UpdateTransport.isGitHubUrl(new URL(url))
+                ? UpdateTransport.race(state, url, null, false, version, reader, File::delete)
+                : UpdateTransport.fetch(url, false, version, reader, File::delete);
+        try {
+            if (!temp.renameTo(cached)) throw new ValidationException("无法保存安装包，请释放手机存储空间后重试。");
+            state.edit().putString(key, metadata).apply();
+            return cached;
         } finally {
-            if (conn != null) conn.disconnect();
+            temp.delete();
         }
     }
 
-    private static byte[] readAll(InputStream in) throws Exception {
-        try (InputStream is = in; ByteArrayOutputStream bos = new ByteArrayOutputStream()) {
-            byte[] buf = new byte[8192];
-            int total = 0;
-            int n;
-            while ((n = is.read(buf)) != -1) {
-                total += n;
-                if (total > MAX_DOWNLOAD_BYTES) {
-                    throw new RuntimeException("响应体积超过上限(" + (MAX_DOWNLOAD_BYTES / (1024 * 1024)) + "MB)");
-                }
-                bos.write(buf, 0, n);
-            }
-            return bos.toByteArray();
+    private static File downloadApk(Context app, UpdateTransport.Request req, InputStream in, long length,
+                                    Installation install, UpdateInfo expected) throws Exception {
+        if (length > MAX_DOWNLOAD_BYTES || (length >= 0 && length < MIN_DOWNLOAD_BYTES)) {
+            throw new ValidationException("服务器返回的安装包大小异常，请重新检查更新。");
         }
+        File temp = File.createTempFile("ota_download_", ".apk", app.getCacheDir());
+        boolean valid = false;
+        try {
+            int total = 0;
+            try (FileOutputStream out = new FileOutputStream(temp)) {
+                byte[] buffer = new byte[16384];
+                int count;
+                while ((count = req.read(in, buffer)) != -1) {
+                    if (!install.current()) throw new IOException("安装请求已结束");
+                    if (total == 0 && count >= 2 && (buffer[0] != 'P' || buffer[1] != 'K')) {
+                        throw new ValidationException("下载线路返回的文件不是 APK，请稍后重试。");
+                    }
+                    total += count;
+                    if (total > MAX_DOWNLOAD_BYTES) throw new ValidationException("下载的安装包超过 32 MB，请重新检查更新。");
+                    out.write(buffer, 0, count);
+                    if (total >= 2) req.responding = true;
+                    install.bytes(total, length);
+                }
+            }
+            if (length >= 0 && total != length) throw new IOException("安装包下载不完整");
+            verifyApk(app, temp, install.target, expected);
+            req.timeout(1);
+            valid = true;
+            return temp;
+        } finally {
+            if (!valid) temp.delete();
+        }
+    }
+
+    private static void verifyApk(Context app, File apk, String target, UpdateInfo expected) throws Exception {
+        if (apk.length() < MIN_DOWNLOAD_BYTES || apk.length() > MAX_DOWNLOAD_BYTES) {
+            throw new ValidationException("安装包大小异常，请重新下载。");
+        }
+        MessageDigest digest = MessageDigest.getInstance("SHA-256");
+        try (FileInputStream in = new FileInputStream(apk)) {
+            int first = in.read();
+            int second = in.read();
+            if (first != 'P' || second != 'K') throw new ValidationException("安装包格式不正确，请重新下载。");
+            if (expected != null && !expected.remoteSha256.isEmpty()) {
+                digest.update((byte) first);
+                digest.update((byte) second);
+                byte[] buffer = new byte[16384];
+                int n;
+                while ((n = in.read(buffer)) != -1) digest.update(buffer, 0, n);
+                if (!expected.remoteSha256.equalsIgnoreCase(hex(digest.digest()))) {
+                    throw new ValidationException("安装包 SHA-256 校验失败，请重新检查更新。");
+                }
+            }
+        }
+        PackageManager pm = app.getPackageManager();
+        int flags = PackageManager.GET_SIGNING_CERTIFICATES;
+        PackageInfo archive = pm.getPackageArchiveInfo(apk.getAbsolutePath(), flags);
+        if (archive == null || !target.equals(archive.packageName)) {
+            throw new ValidationException("安装包无法解析或应用名称不匹配，请重新获取官方安装包。");
+        }
+        Signature[] archiveSignatures = extractSignatures(archive);
+        if (SHIZUKU_PACKAGE.equals(target)) {
+            if (archiveSignatures != null) {
+                for (Signature certificate : archiveSignatures) {
+                    if (certificate != null && SHIZUKU_CERT_SHA256.equals(hex(digest.digest(certificate.toByteArray())))) return;
+                }
+            }
+            throw new ValidationException("Shizuku 签名校验失败，请从 Shizuku 官方发布页下载。");
+        }
+
+        PackageInfo installed = pm.getPackageInfo(target, flags);
+        if (!signaturesOverlap(extractSignatures(installed), archiveSignatures)) {
+            throw new ValidationException(installStatusMessage(PackageInstaller.STATUS_FAILURE_CONFLICT));
+        }
+        long version = archive.getLongVersionCode();
+        if (expected == null || version <= installed.getLongVersionCode()
+                || (expected.remoteVersionCode > 0 && version != expected.remoteVersionCode)
+                || (!expected.remoteVersionName.isEmpty() && !expected.remoteVersionName.equals(archive.versionName))) {
+            throw new ValidationException("安装包版本与更新信息不符，请重新检查更新。");
+        }
+    }
+
+    private static void commitInstall(Context app, File apk, Installation install) {
+        if (!install.current()) return;
+        install.progress("下载完成，正在准备系统安装…");
+        PackageInstaller installer = app.getPackageManager().getPackageInstaller();
+        int sessionId = -1;
+        boolean committed = false;
+        try {
+            PackageInstaller.SessionParams params = new PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL);
+            params.setAppPackageName(install.target);
+            params.setSize(apk.length());
+            sessionId = installer.createSession(params);
+            try (PackageInstaller.Session session = installer.openSession(sessionId);
+                 FileInputStream in = new FileInputStream(apk)) {
+                try (OutputStream out = session.openWrite("package.apk", 0, apk.length())) {
+                    byte[] buffer = new byte[16384];
+                    int n;
+                    while ((n = in.read(buffer)) != -1) out.write(buffer, 0, n);
+                    session.fsync(out);
+                }
+                if (!install.current()) return;
+                Intent result = new Intent(app, UpdateInstallReceiver.class).setAction(UpdateInstallReceiver.ACTION_INSTALL_RESULT);
+                int flags = PendingIntent.FLAG_UPDATE_CURRENT;
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) flags |= PendingIntent.FLAG_MUTABLE;
+                PendingIntent pi = PendingIntent.getBroadcast(app, sessionId, result, flags);
+                install.sessionId = sessionId;
+                INSTALL_SESSIONS.put(sessionId, install);
+                if (!install.current()) return;
+                install.committedAt = SystemClock.elapsedRealtime();
+                session.commit(pi.getIntentSender());
+                committed = true;
+                install.progress("已提交安装请求，等待系统确认…");
+            }
+        } catch (Exception e) {
+            DiagLog.log("Install", "提交安装失败 " + e.getMessage());
+            String error = e instanceof SecurityException
+                    ? installStatusMessage(PackageInstaller.STATUS_FAILURE_BLOCKED) : requestError(e);
+            MAIN.post(() -> install.finish(false, error));
+        } finally {
+            if (!committed && sessionId >= 0) {
+                INSTALL_SESSIONS.remove(sessionId, install);
+                abandon(installer, sessionId);
+            }
+        }
+    }
+
+    private static void abandon(PackageInstaller installer, int sessionId) {
+        try { installer.abandonSession(sessionId); }
+        catch (RuntimeException ignored) {}
     }
 }

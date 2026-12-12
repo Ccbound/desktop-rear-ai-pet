@@ -21,8 +21,10 @@ import android.os.Bundle;
 import android.os.PowerManager;
 import android.os.SystemClock;
 import android.provider.Settings;
+import android.text.Editable;
 import android.text.InputType;
 import android.text.TextUtils;
+import android.text.TextWatcher;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
@@ -152,12 +154,17 @@ public class MainActivity extends Activity
 
     // Runtime UI state
     private boolean syncingSwitches = false;
+    private boolean pendingAutoKeepSwitchEnable = false;
     private boolean checkupExpanded = false;
     private boolean pcManualEditOpen = false;
     private boolean pcSearching = false;
     private boolean pcVerifiedConnected = false;
+    private String activeServerUrl = "";
     private String pcConnectedDisplay = "";
     private int pcProbeSeq = 0;
+    private boolean updatingUrlInputProgrammatically = false;
+    private boolean urlDraftDirty = false;
+    private int urlDraftEditGen = 0;
 
     private boolean startingInFlight = false;
     private boolean stoppingInFlight = false;
@@ -182,6 +189,7 @@ public class MainActivity extends Activity
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         prefs = getSharedPreferences(RearPetActivity.PREFS_NAME, MODE_PRIVATE);
+        activeServerUrl = normalizeServerUrl(prefs.getString("url", ""));
         ShizukuBridge.initContext(getApplicationContext());
         ShizukuBridge.requestBinderFromManager(this);
 
@@ -202,7 +210,7 @@ public class MainActivity extends Activity
 
         setContentView(buildUi());
 
-        DiagLog.setServerUrl(currentUrl());
+        DiagLog.setServerUrl(activeServerUrl);
         DiagLog.log("App", "v" + AppUpdater.getLocalVersionName(this) + " | "
                 + Build.MANUFACTURER + " " + Build.MODEL + " | Android " + Build.VERSION.RELEASE);
 
@@ -219,8 +227,8 @@ public class MainActivity extends Activity
         ShizukuBridge.requestBinderFromManager(this);
         ShizukuBridge.captureOfficialRearRotation(this, ShizukuBridge.detectRearDisplayId(this));
         refreshStatusUi();
-        if (!pcVerifiedConnected && !pcSearching && !rawUrlInput().isEmpty()) {
-            probeCurrentPcAsync(rawUrlInput());
+        if (!pcVerifiedConnected && !pcSearching && !activeServerUrl.isEmpty()) {
+            probeCurrentPcAsync(activeServerUrl, false);
         }
         checkForUpdate(false, false);
     }
@@ -267,10 +275,12 @@ public class MainActivity extends Activity
         if (requestCode == REQ_NOTIF_FOR_LAUNCH) {
             executeStartRearPet();
         } else if (requestCode == REQ_NOTIF_FOR_GUARD_SWITCH) {
-            if (RearPetActivity.hasRearInstance() || RearGuardService.isRunning) {
-                toggleGuard(true, true);
+            pendingAutoKeepSwitchEnable = false;
+            if (!granted) {
+                rollbackAutoKeepRear("未授予通知权限，暂未开启自动常驻（也可重新打开并选暂不开启通知）");
+            } else {
+                applyEnableAutoKeepRear();
             }
-            refreshStatusUi();
         } else if (requestCode == REQ_NOTIF_FOR_CHECKUP) {
             if (granted) {
                 showToast("通知权限已开启");
@@ -889,6 +899,7 @@ public class MainActivity extends Activity
         pcConnectedCapsule.addView(pcSwitchToggle);
 
         pcConnectedCapsule.setOnClickListener(v -> {
+            setUrlInputProgrammatically(activeServerUrl);
             pcManualEditOpen = true;
             refreshPcUi();
         });
@@ -920,6 +931,10 @@ public class MainActivity extends Activity
         pcEditorHeaderAction.setTextSize(12f);
         pcEditorHeaderAction.setPadding(dp(8), dp(2), dp(2), dp(2));
         pcEditorHeaderAction.setOnClickListener(v -> {
+            setUrlInputProgrammatically(activeServerUrl);
+            if (urlInput != null) {
+                urlInput.clearFocus();
+            }
             pcManualEditOpen = false;
             refreshPcUi();
         });
@@ -949,7 +964,23 @@ public class MainActivity extends Activity
         urlInput.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
         urlInput.setBackground(roundedBg(Color.parseColor("#0A0E16"), Color.parseColor("#2B3B52"), 10));
         urlInput.setPadding(dp(12), dp(9), dp(12), dp(9));
-        urlInput.setText(prefs.getString("url", ""));
+        setUrlInputProgrammatically(activeServerUrl);
+        urlInput.addTextChangedListener(new TextWatcher() {
+            @Override
+            public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
+
+            @Override
+            public void onTextChanged(CharSequence s, int start, int before, int count) {}
+
+            @Override
+            public void afterTextChanged(Editable s) {
+                if (updatingUrlInputProgrammatically) return;
+                urlDraftEditGen++;
+                String draftNorm = normalizeUrlForCompare(s != null ? s.toString() : "");
+                String activeNorm = normalizeUrlForCompare(activeServerUrl);
+                urlDraftDirty = !draftNorm.equals(activeNorm);
+            }
+        });
         LinearLayout.LayoutParams urlLp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
         urlLp.topMargin = dp(6);
@@ -1175,13 +1206,15 @@ public class MainActivity extends Activity
                 Color.parseColor("#0F2D22"), Color.parseColor("#7CFFBE"), Color.parseColor("#35B87D"));
         fullBtn.setTextSize(13f);
         fullBtn.setOnClickListener(v -> {
-            if (rawUrlInput().isEmpty()) {
+            if (activeServerUrl.isEmpty()) {
                 pcManualEditOpen = true;
                 refreshPcUi();
-                showToast("请先连接同一 Wi-Fi 下的电脑或输入电脑地址");
+                showToast(!rawDraftInput().isEmpty()
+                        ? "请先点击「连接此地址」确认电脑地址"
+                        : "请先连接同一 Wi-Fi 下的电脑或输入电脑地址");
                 return;
             }
-            savePrefs();
+            saveDisplayIdPref();
             Intent intent = new Intent(this, FullscreenPetActivity.class);
             intent.putExtra("url", currentUrl());
             intent.putExtra("rear_mode", false);
@@ -1315,10 +1348,12 @@ public class MainActivity extends Activity
         if (startingInFlight || stoppingInFlight || repinningInFlight || ShizukuBridge.isProjectionInFlight()) {
             return;
         }
-        if (rawUrlInput().isEmpty()) {
+        if (activeServerUrl.isEmpty()) {
             pcManualEditOpen = true;
             refreshPcUi();
-            showToast("请先连接同一 Wi-Fi 下的电脑或输入电脑端地址");
+            showToast(!rawDraftInput().isEmpty()
+                    ? "请先点击「连接此地址」确认电脑连接后再开启"
+                    : "请先连接同一 Wi-Fi 下的电脑或输入电脑端地址");
             return;
         }
         if (!ShizukuBridge.isShizukuInstalled(this)) {
@@ -1365,7 +1400,8 @@ public class MainActivity extends Activity
                     () -> {
                         prefs.edit().putBoolean(PREF_NOTIF_EXPLAINED_START, true).apply();
                         executeStartRearPet();
-                    }
+                    },
+                    null
             );
             return;
         }
@@ -1376,13 +1412,14 @@ public class MainActivity extends Activity
         if (startingInFlight || stoppingInFlight || repinningInFlight || ShizukuBridge.isProjectionInFlight()) {
             return;
         }
-        savePrefs();
+        saveDisplayIdPref();
         int request = ++projectionRequest;
         int did = ShizukuBridge.detectRearDisplayId(this);
+        String launchUrl = currentUrl();
         startingInFlight = true;
         refreshStatusUi();
 
-        ShizukuBridge.launchOnRearDisplay(this, currentUrl(), did, (ok, detail) -> {
+        ShizukuBridge.launchOnRearDisplay(this, launchUrl, did, (ok, detail) -> {
             startingInFlight = false;
             if (request != projectionRequest) {
                 refreshStatusUi();
@@ -1421,10 +1458,12 @@ public class MainActivity extends Activity
         if (startingInFlight || stoppingInFlight || repinningInFlight || ShizukuBridge.isProjectionInFlight()) {
             return;
         }
-        if (rawUrlInput().isEmpty()) {
+        if (activeServerUrl.isEmpty()) {
             pcManualEditOpen = true;
             refreshPcUi();
-            showToast("请先连接同一 Wi-Fi 下的电脑");
+            showToast(!rawDraftInput().isEmpty()
+                    ? "请先点击「连接此地址」确认电脑连接"
+                    : "请先连接同一 Wi-Fi 下的电脑");
             return;
         }
         if (!ShizukuBridge.isBinderAlive()) {
@@ -1436,9 +1475,10 @@ public class MainActivity extends Activity
             return;
         }
 
-        savePrefs();
+        saveDisplayIdPref();
         int request = ++projectionRequest;
         int did = ShizukuBridge.detectRearDisplayId(this);
+        String launchUrl = currentUrl();
         repinningInFlight = true;
         refreshStatusUi();
 
@@ -1446,7 +1486,7 @@ public class MainActivity extends Activity
         if (RearGuardService.isRunning && RearPetActivity.hasRearInstance()
                 && RearPetActivity.activeDisplayId == 1 && did == 1) {
             long gen = RearGuardService.currentGuardGen();
-            ShizukuBridge.guardRepinOnRearDisplay(this, currentUrl(), did, gen, true, (ok, detail) -> {
+            ShizukuBridge.guardRepinOnRearDisplay(this, launchUrl, did, gen, true, (ok, detail) -> {
                 String out = detail == null ? "" : detail;
                 boolean instantSuccess = ok && !out.contains("OK:refront_pending:")
                         && !out.contains("OK:no_rear_task") && !out.contains("OK:yield:");
@@ -1458,16 +1498,16 @@ public class MainActivity extends Activity
                     return;
                 }
                 // Fallback to full foreground-initiated projection
-                relaunchForRepin(request, did);
+                relaunchForRepin(request, did, launchUrl);
             });
             return;
         }
 
-        relaunchForRepin(request, did);
+        relaunchForRepin(request, did, launchUrl);
     }
 
-    private void relaunchForRepin(int request, int did) {
-        ShizukuBridge.launchOnRearDisplay(this, currentUrl(), did, (ok, detail) -> {
+    private void relaunchForRepin(int request, int did, String launchUrl) {
+        ShizukuBridge.launchOnRearDisplay(this, launchUrl, did, (ok, detail) -> {
             repinningInFlight = false;
             if (request != projectionRequest) {
                 refreshStatusUi();
@@ -1482,64 +1522,112 @@ public class MainActivity extends Activity
         });
     }
 
-    private void handleAutoKeepRearSwitchChanged(boolean checked) {
-        prefs.edit().putBoolean(PREF_AUTO_KEEP_REAR, checked).apply();
-        if (checked) {
-            if (!isNotificationPermissionGranted() && !prefs.getBoolean(PREF_NOTIF_EXPLAINED_START, false)) {
-                showNotificationExplainDialog(
-                        "开启常驻通知防掉线",
-                        "开启通知后，自动保持背屏常驻在后台更不易被系统清理，并支持从通知栏一键拉回背屏。",
-                        "去允许通知",
-                        "暂不开启通知",
-                        () -> {
-                            prefs.edit()
-                                    .putBoolean(PREF_NOTIF_EXPLAINED_START, true)
-                                    .putBoolean(PREF_NOTIF_REQUESTED_ONCE, true)
-                                    .apply();
-                            if (Build.VERSION.SDK_INT >= 33
-                                    && checkSelfPermission("android.permission.POST_NOTIFICATIONS")
-                                    != PackageManager.PERMISSION_GRANTED) {
-                                try {
-                                    requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"},
-                                            REQ_NOTIF_FOR_GUARD_SWITCH);
-                                    return;
-                                } catch (Throwable ignored) {}
-                            }
-                            openNotificationSettings();
-                            if (RearPetActivity.hasRearInstance()) toggleGuard(true, true);
-                        },
-                        () -> {
-                            prefs.edit().putBoolean(PREF_NOTIF_EXPLAINED_START, true).apply();
-                            if (RearPetActivity.hasRearInstance()) toggleGuard(true, true);
-                            else showToast("已开启自动保持背屏常驻（下次开启桌宠时自动生效）");
-                        }
-                );
-                return;
+    private void rollbackAutoKeepRear(String toastMsg) {
+        pendingAutoKeepSwitchEnable = false;
+        prefs.edit().putBoolean(PREF_AUTO_KEEP_REAR, false).apply();
+        refreshStatusUi();
+        if (toastMsg != null && !toastMsg.isEmpty()) {
+            showToast(toastMsg);
+        }
+    }
+
+    private void applyEnableAutoKeepRear() {
+        pendingAutoKeepSwitchEnable = false;
+        if (!ShizukuBridge.isBinderAlive()) {
+            ShizukuBridge.requestBinderFromManager(this);
+        }
+        if (!ShizukuBridge.isPermissionGranted()) {
+            rollbackAutoKeepRear("请先完成 Shizuku 启动与授权后再开启自动常驻");
+            return;
+        }
+        if (isPetCurrentlyRunning()) {
+            if (!RearGuardService.isRunning) {
+                boolean started = toggleGuard(true, false);
+                if (!started) {
+                    rollbackAutoKeepRear("系统暂时限制了后台常驻，未能开启，请稍后重试");
+                    return;
+                }
             }
-            if (RearPetActivity.hasRearInstance() && !RearGuardService.isRunning) {
-                toggleGuard(true, true);
-            } else {
-                showToast("已开启自动保持背屏常驻");
-            }
+            prefs.edit().putBoolean(PREF_AUTO_KEEP_REAR, true).apply();
+            refreshStatusUi();
+            showToast("已开启自动保持背屏常驻");
         } else {
+            prefs.edit().putBoolean(PREF_AUTO_KEEP_REAR, true).apply();
+            refreshStatusUi();
+            showToast("已开启自动保持背屏常驻（下次开启桌宠时自动生效）");
+        }
+    }
+
+    private void handleAutoKeepRearSwitchChanged(boolean checked) {
+        if (!checked) {
+            pendingAutoKeepSwitchEnable = false;
+            prefs.edit().putBoolean(PREF_AUTO_KEEP_REAR, false).apply();
             if (RearGuardService.isRunning) {
                 toggleGuard(false, false);
                 showToast("已关闭后台自动常驻（当前背屏画面保持单次显示）");
             } else {
                 showToast("已设为单次投屏模式（开启桌宠时不启用后台常驻）");
             }
+            refreshStatusUi();
+            return;
         }
-        refreshStatusUi();
+
+        if (!ShizukuBridge.isBinderAlive()) {
+            ShizukuBridge.requestBinderFromManager(this);
+        }
+        if (!ShizukuBridge.isPermissionGranted()) {
+            rollbackAutoKeepRear("请先完成 Shizuku 启动与授权后再开启自动常驻");
+            return;
+        }
+
+        if (!isNotificationPermissionGranted() && !prefs.getBoolean(PREF_NOTIF_EXPLAINED_START, false)) {
+            pendingAutoKeepSwitchEnable = true;
+            refreshStatusUi();
+            showNotificationExplainDialog(
+                    "开启常驻通知防掉线",
+                    "开启通知后，自动保持背屏常驻在后台更不易被系统清理，并支持从通知栏一键拉回背屏。",
+                    "去允许通知",
+                    "暂不开启通知",
+                    () -> {
+                        prefs.edit()
+                                .putBoolean(PREF_NOTIF_EXPLAINED_START, true)
+                                .putBoolean(PREF_NOTIF_REQUESTED_ONCE, true)
+                                .apply();
+                        if (Build.VERSION.SDK_INT >= 33
+                                && checkSelfPermission("android.permission.POST_NOTIFICATIONS")
+                                != PackageManager.PERMISSION_GRANTED) {
+                            try {
+                                requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"},
+                                        REQ_NOTIF_FOR_GUARD_SWITCH);
+                                return;
+                            } catch (Throwable ignored) {}
+                        }
+                        rollbackAutoKeepRear("请在系统设置中开启通知后，返回重新打开自动常驻开关");
+                        openNotificationSettings();
+                    },
+                    () -> {
+                        prefs.edit().putBoolean(PREF_NOTIF_EXPLAINED_START, true).apply();
+                        applyEnableAutoKeepRear();
+                    },
+                    () -> rollbackAutoKeepRear("已取消开启自动保持背屏常驻")
+            );
+            return;
+        }
+
+        applyEnableAutoKeepRear();
     }
 
-    private void toggleGuard(boolean enable, boolean toastOnResult) {
-        savePrefs();
+    private boolean toggleGuard(boolean enable, boolean toastOnResult) {
+        saveDisplayIdPref();
         Intent svc = new Intent(this, RearGuardService.class);
         if (enable) {
+            if (!ShizukuBridge.isBinderAlive()) {
+                ShizukuBridge.requestBinderFromManager(this);
+            }
             if (!ShizukuBridge.isPermissionGranted()) {
                 if (toastOnResult) showToast("请先完成 Shizuku 授权再开启自动常驻");
                 refreshStatusUi();
-                return;
+                return false;
             }
             svc.setAction(RearGuardService.ACTION_START);
             svc.putExtra("url", currentUrl());
@@ -1548,9 +1636,11 @@ public class MainActivity extends Activity
             try {
                 startForegroundService(svc);
                 if (toastOnResult) showToast("已开启自动保持背屏常驻");
+                return true;
             } catch (IllegalStateException | SecurityException e) {
                 DiagLog.log("Guard", "启动后台常驻失败 " + e);
                 if (toastOnResult) showToast("系统暂时限制了后台常驻，请重试一次");
+                return false;
             }
         } else {
             svc.setAction(RearGuardService.ACTION_STOP);
@@ -1558,6 +1648,7 @@ public class MainActivity extends Activity
                 startService(svc);
             } catch (Throwable ignored) {}
             if (toastOnResult) showToast("已关闭自动保持背屏常驻");
+            return true;
         }
     }
 
@@ -1592,21 +1683,41 @@ public class MainActivity extends Activity
 
     private void showNotificationExplainDialog(String title, String message,
                                                String positiveText, String negativeText,
-                                               Runnable onPositive, Runnable onNegative) {
+                                               Runnable onPositive, Runnable onNegative,
+                                               Runnable onCancel) {
         if (isFinishing() || isDestroyed()) return;
+        final boolean[] handled = {false};
         try {
             new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
                     .setTitle(title)
                     .setMessage(message)
                     .setPositiveButton(positiveText, (d, w) -> {
+                        handled[0] = true;
                         if (onPositive != null) onPositive.run();
                     })
                     .setNegativeButton(negativeText, (d, w) -> {
+                        handled[0] = true;
                         if (onNegative != null) onNegative.run();
+                    })
+                    .setOnCancelListener(d -> {
+                        if (!handled[0]) {
+                            handled[0] = true;
+                            if (onCancel != null) onCancel.run();
+                        }
+                    })
+                    .setOnDismissListener(d -> {
+                        if (!handled[0]) {
+                            handled[0] = true;
+                            if (onCancel != null) onCancel.run();
+                        }
                     })
                     .show();
         } catch (Throwable t) {
-            if (onPositive != null) onPositive.run();
+            if (!handled[0]) {
+                handled[0] = true;
+                if (onCancel != null) onCancel.run();
+                else if (onNegative != null) onNegative.run();
+            }
         }
     }
 
@@ -1668,6 +1779,7 @@ public class MainActivity extends Activity
                             openNotificationSettings();
                         }
                     },
+                    null,
                     null
             );
             return;
@@ -1798,9 +1910,10 @@ public class MainActivity extends Activity
         // Sync Advanced Settings switches & Shizuku reinstall button state
         syncingSwitches = true;
         if (autoKeepRearSwitch != null) {
-            boolean switchState = petRunning
+            boolean switchState = pendingAutoKeepSwitchEnable
+                    || (petRunning
                     ? RearGuardService.isRunning
-                    : prefs.getBoolean(PREF_AUTO_KEEP_REAR, true);
+                    : prefs.getBoolean(PREF_AUTO_KEEP_REAR, true));
             autoKeepRearSwitch.setChecked(switchState);
         }
         if (ecoFaceDownSwitch != null) {
@@ -1986,6 +2099,7 @@ public class MainActivity extends Activity
             boolean hasRearView = RearPetActivity.hasRearInstance();
             boolean guardActive = RearGuardService.isRunning;
             boolean guardPaused = RearGuardService.isGuardPaused();
+            boolean unsafeLanding = RearGuardService.isUnsafeLanding();
 
             if (stoppingInFlight) {
                 mainStatusDot.setTextColor(Color.parseColor("#FFB830"));
@@ -2003,12 +2117,18 @@ public class MainActivity extends Activity
                 mainStatusDot.setTextColor(Color.parseColor("#38F59A"));
                 mainStatusTitle.setText("背屏桌宠运行中（单次投屏）");
                 mainStatusSub.setText("当前未开启自动保持背屏常驻；若被系统切走可点下方「立即拉回背屏」。");
-            } else {
+            } else if (!shizukuGranted) {
                 mainStatusDot.setTextColor(Color.parseColor("#FFB830"));
                 mainStatusTitle.setText("背屏画面暂未显示");
-                mainStatusSub.setText(!shizukuGranted
-                        ? "Shizuku 已断开，请先完成上方 Shizuku 启动或授权后再拉回背屏。"
-                        : "常驻服务运行中，锁屏时会自动恢复，也可直接点击下方「立即拉回背屏」。");
+                mainStatusSub.setText("Shizuku 已断开，请先完成上方 Shizuku 启动或授权，再点击「立即拉回背屏」。");
+            } else if (unsafeLanding) {
+                mainStatusDot.setTextColor(Color.parseColor("#FFB830"));
+                mainStatusTitle.setText("背屏桌宠已暂停显示");
+                mainStatusSub.setText("检测到显示位置异常已自动暂停，请点击下方「立即拉回背屏」恢复显示。");
+            } else {
+                mainStatusDot.setTextColor(Color.parseColor("#FFB830"));
+                mainStatusTitle.setText("背屏桌宠已暂停显示");
+                mainStatusSub.setText("常驻服务运行中，锁屏时会自动恢复，也可直接点击下方「立即拉回背屏」恢复。");
             }
 
             mainPrimaryBtn.setBackground(roundedBg(
@@ -2018,6 +2138,11 @@ public class MainActivity extends Activity
             mainPrimaryBtn.setEnabled(!busy);
             mainPrimaryBtn.setAlpha(busy ? 0.65f : 1f);
 
+            boolean emphasizeRepin = !hasRearView || guardPaused || unsafeLanding;
+            mainRepinBtn.setBackground(roundedBg(
+                    emphasizeRepin ? Color.parseColor("#0E3D50") : Color.parseColor("#142738"),
+                    emphasizeRepin ? Color.parseColor("#34E8FF") : Color.parseColor("#2E5C7E"),
+                    12));
             mainRepinBtn.setVisibility(View.VISIBLE);
             mainRepinBtn.setText(repinningInFlight ? "正在拉回背屏…" : "立即拉回背屏");
             mainRepinBtn.setEnabled(!busy);
@@ -2029,15 +2154,36 @@ public class MainActivity extends Activity
     // PC Auto-Discovery & Reachability Capsule
     // =========================================================================
 
-    private String rawUrlInput() {
-        return urlInput != null ? urlInput.getText().toString().trim() : prefs.getString("url", "").trim();
+    private String rawDraftInput() {
+        return urlInput != null ? urlInput.getText().toString().trim() : "";
+    }
+
+    private String normalizeServerUrl(String raw) {
+        if (raw == null) return "";
+        String s = raw.trim();
+        if (s.isEmpty()) return "";
+        if (!s.startsWith("http://") && !s.startsWith("https://")) {
+            s = "http://" + s;
+        }
+        return s;
+    }
+
+    private void setUrlInputProgrammatically(String text) {
+        updatingUrlInputProgrammatically = true;
+        try {
+            if (urlInput != null) {
+                String safe = text == null ? "" : text;
+                urlInput.setText(safe);
+                urlInput.setSelection(urlInput.getText().length());
+            }
+            urlDraftDirty = false;
+        } finally {
+            updatingUrlInputProgrammatically = false;
+        }
     }
 
     private String currentUrl() {
-        String s = rawUrlInput();
-        if (s.isEmpty()) return "http://127.0.0.1:8765/";
-        if (!s.startsWith("http://") && !s.startsWith("https://")) s = "http://" + s;
-        return s;
+        return activeServerUrl.isEmpty() ? "http://127.0.0.1:8765/" : activeServerUrl;
     }
 
     private String formatShortHost(String urlStr) {
@@ -2055,47 +2201,61 @@ public class MainActivity extends Activity
         return u.replaceFirst("^https?://", "").replaceAll("/+$", "");
     }
 
-    private void savePrefs() {
-        String u = currentUrl();
-        DiagLog.setServerUrl(u);
+    private void saveDisplayIdPref() {
         prefs.edit()
-                .putString("url", u)
                 .putInt("display_id", ShizukuBridge.detectRearDisplayId(this))
                 .apply();
-        if (RearGuardService.isRunning) {
+    }
+
+    private void commitActiveServerUrl(String newUrl, boolean syncInputBox) {
+        String norm = normalizeServerUrl(newUrl);
+        activeServerUrl = norm;
+        DiagLog.setServerUrl(norm);
+        prefs.edit()
+                .putString("url", norm)
+                .putInt("display_id", ShizukuBridge.detectRearDisplayId(this))
+                .apply();
+        if (syncInputBox) {
+            setUrlInputProgrammatically(norm);
+        } else {
+            String draftNorm = normalizeUrlForCompare(rawDraftInput());
+            urlDraftDirty = !draftNorm.equals(normalizeUrlForCompare(norm));
+        }
+        if (RearGuardService.isRunning && !norm.isEmpty()) {
             try {
                 Intent cfgIntent = new Intent(this, RearGuardService.class);
                 cfgIntent.setAction(RearGuardService.ACTION_UPDATE_CONFIG);
-                cfgIntent.putExtra("url", u);
+                cfgIntent.putExtra("url", norm);
                 cfgIntent.putExtra(PREF_ECO_FACEDOWN, prefs.getBoolean(PREF_ECO_FACEDOWN, true));
                 startService(cfgIntent);
             } catch (Throwable ignored) {}
         }
-        if (!pcVerifiedConnected && !rawUrlInput().isEmpty()) {
-            probeCurrentPcAsync(u, false);
-        }
     }
 
     private void handleManualUrlSave() {
-        String raw = rawUrlInput();
-        if (raw.isEmpty()) {
+        String rawDraft = rawDraftInput();
+        if (rawDraft.isEmpty()) {
             showToast("请输入电脑端显示的局域网地址");
             return;
         }
-        String normalized = currentUrl();
-        urlInput.setText(normalized);
-        savePrefs();
+        String normalized = normalizeServerUrl(rawDraft);
+        commitActiveServerUrl(normalized, true);
+        if (urlInput != null) {
+            urlInput.clearFocus();
+        }
+        pcVerifiedConnected = false;
+        pcConnectedDisplay = "";
         pcSearching = true;
         refreshPcUi();
         probeCurrentPcAsync(normalized, true);
     }
 
     private void startDiscovery(boolean userInitiated) {
+        final int editGenAtStart = urlDraftEditGen;
         pcSearching = true;
         refreshPcUi();
-        final String existingUrl = rawUrlInput();
-        if (!existingUrl.isEmpty()) {
-            probeCurrentPcAsync(existingUrl, false);
+        if (!activeServerUrl.isEmpty()) {
+            probeCurrentPcAsync(activeServerUrl, false);
         }
 
         LanDiscovery.discoverAsync(hosts -> {
@@ -2103,18 +2263,22 @@ public class MainActivity extends Activity
             lastHosts = hosts;
             pcSearching = false;
 
-            String cur = rawUrlInput();
-            LanDiscovery.DiscoveredHost matched = findMatchingHost(hosts, cur);
+            boolean userEditing = (urlDraftEditGen != editGenAtStart)
+                    || urlDraftDirty
+                    || (pcManualEditOpen && urlInput != null && urlInput.hasFocus());
+
+            LanDiscovery.DiscoveredHost matched = findMatchingHost(hosts, activeServerUrl);
             if (matched != null) {
                 pcVerifiedConnected = true;
                 pcConnectedDisplay = formatDiscoveredLabel(matched);
-                if (!userInitiated) {
+                if (!userInitiated && !userEditing) {
                     pcManualEditOpen = false;
                 }
-            } else if (hosts != null && hosts.size() == 1 && (cur.isEmpty() || !pcVerifiedConnected)) {
+            } else if (hosts != null && hosts.size() == 1
+                    && (activeServerUrl.isEmpty() || !pcVerifiedConnected)
+                    && !userEditing) {
                 LanDiscovery.DiscoveredHost only = hosts.get(0);
-                urlInput.setText(only.url);
-                savePrefs();
+                commitActiveServerUrl(only.url, true);
                 pcVerifiedConnected = true;
                 pcConnectedDisplay = formatDiscoveredLabel(only);
                 pcManualEditOpen = false;
@@ -2146,6 +2310,7 @@ public class MainActivity extends Activity
     private String normalizeUrlForCompare(String u) {
         if (u == null) return "";
         String s = u.trim();
+        if (s.isEmpty()) return "";
         if (!s.startsWith("http://") && !s.startsWith("https://")) s = "http://" + s;
         while (s.endsWith("/")) s = s.substring(0, s.length() - 1);
         return s.toLowerCase();
@@ -2158,16 +2323,9 @@ public class MainActivity extends Activity
         return h.ip + ":" + h.port;
     }
 
-    private void probeCurrentPcAsync(String targetUrl) {
-        probeCurrentPcAsync(targetUrl, false);
-    }
-
     private void probeCurrentPcAsync(String targetUrl, boolean manualSave) {
-        String normalized = targetUrl.trim();
+        String normalized = normalizeServerUrl(targetUrl);
         if (normalized.isEmpty()) return;
-        if (!normalized.startsWith("http://") && !normalized.startsWith("https://")) {
-            normalized = "http://" + normalized;
-        }
         while (normalized.endsWith("/")) {
             normalized = normalized.substring(0, normalized.length() - 1);
         }
@@ -2211,26 +2369,32 @@ public class MainActivity extends Activity
             final String finalLabel = label;
             runOnUiThread(() -> {
                 if (isDestroyed() || isFinishing() || seq != pcProbeSeq) return;
+                if (!normalizeUrlForCompare(base).equals(normalizeUrlForCompare(activeServerUrl))) {
+                    return;
+                }
+                pcSearching = false;
                 if (finalOk) {
                     pcVerifiedConnected = true;
                     pcConnectedDisplay = finalLabel;
-                    pcSearching = false;
-                    pcManualEditOpen = false;
+                    boolean userEditingDraft = urlDraftDirty
+                            || (!manualSave && pcManualEditOpen && urlInput != null && urlInput.hasFocus());
+                    if (!userEditingDraft) {
+                        pcManualEditOpen = false;
+                    }
                     checkForUpdate(false, true);
                     if (manualSave) {
                         showToast("已连接电脑：" + finalLabel);
                     }
                 } else if (manualSave) {
-                    // Respect manual custom URL while keeping clear feedback
-                    pcVerifiedConnected = true;
-                    pcConnectedDisplay = finalLabel;
-                    pcSearching = false;
-                    pcManualEditOpen = false;
-                    showToast("已保存地址：" + finalLabel + "（暂未检测到电脑响应，请确认电脑服务已启动）", true);
+                    pcVerifiedConnected = false;
+                    pcConnectedDisplay = "";
+                    pcManualEditOpen = true;
+                    showToast("已保存地址 " + finalLabel + "，但暂未连上电脑服务，请确认电脑端已启动后重试", true);
                 } else {
                     LanDiscovery.DiscoveredHost matched = findMatchingHost(lastHosts, base);
                     if (matched == null) {
                         pcVerifiedConnected = false;
+                        pcConnectedDisplay = "";
                     }
                 }
                 refreshPcUi();
@@ -2245,18 +2409,22 @@ public class MainActivity extends Activity
         pcEditorCard.setVisibility(showCompactCapsule ? View.GONE : View.VISIBLE);
 
         if (showCompactCapsule) {
-            String disp = pcConnectedDisplay.isEmpty() ? formatShortHost(rawUrlInput()) : pcConnectedDisplay;
+            String disp = pcConnectedDisplay.isEmpty() ? formatShortHost(activeServerUrl) : pcConnectedDisplay;
             pcConnectedText.setText("✓ 已连接电脑 · " + disp);
             return;
         }
 
         pcEditorHeaderAction.setVisibility(pcVerifiedConnected ? View.VISIBLE : View.GONE);
         if (pcSearching) {
-            pcStatusHint.setText("正在搜索同一 Wi-Fi 下的电脑服务…");
+            pcStatusHint.setText("正在连接并检测同一 Wi-Fi 下的电脑服务…");
             pcStatusHint.setTextColor(Color.parseColor("#7ADDF5"));
         } else if (pcVerifiedConnected) {
-            pcStatusHint.setText("当前已连接：" + pcConnectedDisplay + "（可切换其他电脑或修改地址）");
+            pcStatusHint.setText("当前已连接：" + pcConnectedDisplay + "（输入新地址后点「连接此地址」切换，或点右上角收起）");
             pcStatusHint.setTextColor(Color.parseColor("#7CFFBE"));
+        } else if (!activeServerUrl.isEmpty()) {
+            pcStatusHint.setText("已保存地址 " + formatShortHost(activeServerUrl)
+                    + "，但暂未连上电脑服务：请确认电脑端已启动且同连一个 Wi-Fi（关闭手机 VPN），可点「连接此地址」重试。");
+            pcStatusHint.setTextColor(Color.parseColor("#FFB866"));
         } else {
             pcStatusHint.setText("尚未连上电脑：请确认电脑端已启动服务且与手机连同一 Wi-Fi（关闭手机 VPN），或手动输入电脑端显示的地址。");
             pcStatusHint.setTextColor(Color.parseColor("#FFB866"));
@@ -2270,7 +2438,7 @@ public class MainActivity extends Activity
         if (lastHosts == null || lastHosts.isEmpty()) {
             return;
         }
-        String activeNorm = normalizeUrlForCompare(rawUrlInput());
+        String activeNorm = normalizeUrlForCompare(activeServerUrl);
         for (LanDiscovery.DiscoveredHost h : lastHosts) {
             boolean selected = activeNorm.equals(normalizeUrlForCompare(h.url)) && pcVerifiedConnected;
             String label = selected
@@ -2288,8 +2456,10 @@ public class MainActivity extends Activity
             lp.bottomMargin = dp(6);
             chip.setLayoutParams(lp);
             chip.setOnClickListener(v -> {
-                urlInput.setText(h.url);
-                savePrefs();
+                commitActiveServerUrl(h.url, true);
+                if (urlInput != null) {
+                    urlInput.clearFocus();
+                }
                 pcVerifiedConnected = true;
                 pcConnectedDisplay = formatDiscoveredLabel(h);
                 pcManualEditOpen = false;
@@ -2307,9 +2477,8 @@ public class MainActivity extends Activity
 
     private void installOrDownloadShizuku() {
         if (shizukuInstallingInFlight || AppUpdater.isInstalling(SHIZUKU_PKG)) return;
-        String u = rawUrlInput();
-        if (!u.isEmpty() && pcVerifiedConnected) {
-            String base = currentUrl();
+        if (!activeServerUrl.isEmpty() && pcVerifiedConnected) {
+            String base = activeServerUrl;
             while (base.endsWith("/")) base = base.substring(0, base.length() - 1);
             String lanShizukuUrl = base + "/download/Shizuku.apk";
             startShizukuApkInstall(lanShizukuUrl, true);
@@ -2412,8 +2581,7 @@ public class MainActivity extends Activity
             lastAutoUpdateCheckAt = now;
         }
         int sequence = ++updateCheckSequence;
-        String u = rawUrlInput();
-        String baseUrl = u.isEmpty() ? "" : currentUrl();
+        String baseUrl = activeServerUrl.isEmpty() ? "" : activeServerUrl;
         AppUpdater.checkUpdateAsync(this, baseUrl, manual, info -> {
             if (manual) {
                 manualUpdateCheckInFlight = false;

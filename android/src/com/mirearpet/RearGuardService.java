@@ -42,6 +42,8 @@ public class RearGuardService extends Service implements ShizukuBridge.Listener 
     public static final String ACTION_STOP = "com.mirearpet.GUARD_STOP";
     public static final String ACTION_REPIN_NOW = "com.mirearpet.GUARD_REPIN_NOW";
     public static final String ACTION_UPDATE_CONFIG = "com.mirearpet.GUARD_UPDATE_CONFIG";
+    public static final String EXTRA_DISABLE_AUTO_PREF = "disable_auto_keep_rear";
+    public static final String PREF_AUTO_KEEP_REAR = "auto_keep_rear";
     public static volatile boolean isRunning = false;
     private static volatile RearGuardService activeInstance = null;
     private static final Handler MAIN_HANDLER = new Handler(Looper.getMainLooper());
@@ -75,6 +77,11 @@ public class RearGuardService extends Service implements ShizukuBridge.Listener 
     public static boolean isGuardPaused() {
         RearGuardService svc = activeInstance;
         return svc != null && isRunning && (svc.rearPaused || svc.unsafeLanding);
+    }
+
+    public static boolean isUnsafeLanding() {
+        RearGuardService svc = activeInstance;
+        return svc != null && isRunning && svc.unsafeLanding;
     }
 
     private static final String CHANNEL_ID = "mi_rear_pet_guard";
@@ -459,6 +466,12 @@ public class RearGuardService extends Service implements ShizukuBridge.Listener 
     public int onStartCommand(Intent intent, int flags, int startId) {
         String action = intent != null ? intent.getAction() : ACTION_START;
         if (ACTION_STOP.equals(action)) {
+            if (intent != null && intent.getBooleanExtra(EXTRA_DISABLE_AUTO_PREF, false)) {
+                getSharedPreferences(RearPetActivity.PREFS_NAME, MODE_PRIVATE)
+                        .edit()
+                        .putBoolean(PREF_AUTO_KEEP_REAR, false)
+                        .apply();
+            }
             isRunning = false;
             invalidateAutoRepin();
             ecoSleeping = false;
@@ -664,7 +677,9 @@ public class RearGuardService extends Service implements ShizukuBridge.Listener 
         PendingIntent repinIntent = PendingIntent.getService(
                 this, 2, new Intent(this, RearGuardService.class).setAction(ACTION_REPIN_NOW), piFlags);
         PendingIntent stopIntent = PendingIntent.getService(
-                this, 3, new Intent(this, RearGuardService.class).setAction(ACTION_STOP), piFlags);
+                this, 3, new Intent(this, RearGuardService.class)
+                        .setAction(ACTION_STOP)
+                        .putExtra(EXTRA_DISABLE_AUTO_PREF, true), piFlags);
 
         Notification.Builder b = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
                 ? new Notification.Builder(this, CHANNEL_ID)
@@ -687,7 +702,9 @@ public class RearGuardService extends Service implements ShizukuBridge.Listener 
             }
         } else if (rearPaused || unsafeLanding) {
             title = "背屏桌宠已暂停显示";
-            subtitle = unsafeLanding ? "点此返回桌宠重新开启背屏" : "点此或点下方「立即拉回背屏」即可恢复";
+            subtitle = unsafeLanding
+                    ? "点此打开桌宠并点击「立即拉回背屏」恢复显示"
+                    : "点此或点下方「立即拉回背屏」即可恢复";
             action = unsafeLanding ? openApp : repinIntent;
         } else if (wakeLockUnavailable) {
             subtitle = "系统省电限制了背屏常亮，点此打开「防掉线体检」设置";

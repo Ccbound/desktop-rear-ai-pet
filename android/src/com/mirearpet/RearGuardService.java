@@ -495,7 +495,7 @@ public class RearGuardService extends Service implements ShizukuBridge.Listener 
         }
 
         boolean hasTask = RearPetActivity.hasRearInstance();
-        if (force && (!hasTask || unsafeLanding)) {
+        if (force && (!hasTask || unsafeLanding || rearPaused)) {
             projectFromNotification(expectedGen);
             return;
         }
@@ -527,12 +527,14 @@ public class RearGuardService extends Service implements ShizukuBridge.Listener 
         ShizukuBridge.guardRepinOnRearDisplay(this, guardUrl, guardDisplayId, expectedGen, force, (ok, detail) -> {
             repinInFlight = false;
             if (!canGuardRun(expectedGen, force)) return;
-            if (detail.contains("FAIL:wrong_display:")) {
+            boolean pending = detail.contains("OK:refront_pending:");
+            if (force && (!ok || pending || detail.contains("OK:no_rear_task"))) {
+                projectFromNotification(expectedGen);
+            } else if (detail.contains("FAIL:wrong_display:")) {
                 notifyUnsafeLanding();
             } else if (detail.contains("OK:no_rear_task")) {
-                if (force) projectFromNotification(expectedGen);
-                else recover();
-            } else if (!ok || detail.contains("OK:refront_pending:") || detail.contains("front_not_off_locked")
+                recover();
+            } else if (!ok || pending || detail.contains("front_not_off_locked")
                     || (!detail.contains("OK:yield:") && !RearPetActivity.isRearReady())) {
                 if (force || ++refrontAttempts >= 2) {
                     markPaused();

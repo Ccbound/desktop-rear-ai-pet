@@ -503,8 +503,13 @@ public final class AppUpdater {
 
     private static File downloadApk(Context app, UpdateTransport.Request req, InputStream in, long length,
                                     Installation install, UpdateInfo expected) throws Exception {
-        if (length > MAX_DOWNLOAD_BYTES || (length >= 0 && length < MIN_DOWNLOAD_BYTES)) {
+        if (length >= 0 && !isAllowedApkSize(length)) {
             throw new ValidationException("服务器返回的安装包大小异常，请重新检查更新。");
+        }
+        synchronized (install) {
+            if (install.reportedBytes != 0) install.progress("正在切换下载线路…");
+            install.reportedBytes = 0;
+            install.progressAt = 0;
         }
         File temp = File.createTempFile("ota_download_", ".apk", app.getCacheDir());
         boolean valid = false;
@@ -538,7 +543,7 @@ public final class AppUpdater {
     }
 
     private static void verifyApk(Context app, File apk, String target, UpdateInfo expected) throws Exception {
-        if (apk.length() < MIN_DOWNLOAD_BYTES || apk.length() > MAX_DOWNLOAD_BYTES) {
+        if (!isAllowedApkSize(apk.length())) {
             throw new ValidationException("安装包大小异常，请重新下载。");
         }
         MessageDigest digest = MessageDigest.getInstance("SHA-256");
@@ -583,6 +588,10 @@ public final class AppUpdater {
                 || (!expected.remoteVersionName.isEmpty() && !expected.remoteVersionName.equals(archive.versionName))) {
             throw new ValidationException("安装包版本与更新信息不符，请重新检查更新。");
         }
+    }
+
+    static boolean isAllowedApkSize(long bytes) {
+        return bytes >= MIN_DOWNLOAD_BYTES && bytes <= MAX_DOWNLOAD_BYTES;
     }
 
     private static void commitInstall(Context app, File apk, Installation install) {

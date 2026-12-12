@@ -102,7 +102,8 @@ public final class RearShellHelper {
                     System.out.println("FAIL:invalid_rear_display");
                     System.exit(2);
                 } else if ("guard_repin".equals(mode)) {
-                    System.out.println(refront(atm, atmClass, getRoots, pkg, url));
+                    boolean force = args.length > 4 && "notification".equals(args[4]);
+                    System.out.println(refront(atm, atmClass, getRoots, pkg, url, force));
                 } else {
                     System.out.println(startStrictRear(atm, atmClass, getRoots, pkg, url, false,
                             "guard_rebuild".equals(mode)));
@@ -261,7 +262,7 @@ public final class RearShellHelper {
                             System.out.flush();
                             continue;
                         }
-                        String result = refront(atm, atmClass, getRoots, pkg, null);
+                        String result = refront(atm, atmClass, getRoots, pkg, null, false);
                         System.out.println("LOG:lock_refront=" + result);
                     } catch (Throwable t) {
                         System.out.println("LOG:lock_refront_err=" + oneLine(String.valueOf(t.getMessage()), 140));
@@ -309,13 +310,23 @@ public final class RearShellHelper {
     }
 
     private static String refront(Object atm, Class<?> atmClass, Method getRoots,
-                                  String pkg, String url) throws Exception {
+                                  String pkg, String url, boolean force) throws Exception {
         for (int attempt = 0; attempt <= 2; attempt++) {
             String blocker = findYieldBlocker(atm, getRoots, pkg, 1);
             if (blocker != null) return "OK:yield:" + blocker;
             TaskInfo task = findTask(atm, getRoots, pkg, "RearPetActivity");
             if (task == null) return "OK:no_rear_task";
             if (task.displayId != 1) return removeWrongDisplay(atm, atmClass, task);
+            if (force) {
+                Object display = getDisplayInfo(1);
+                if (display == null) return "FAIL:rear_display_missing";
+                if (display.getClass().getField("state").getInt(display) != android.view.Display.STATE_ON) {
+                    if (callIsActive()) return "OK:yield:call_active";
+                    if (attempt == 0) wakeDisplay(1);
+                    if (attempt < 2) SystemClock.sleep(220);
+                    continue;
+                }
+            }
             if (task.visible) {
                 return attempt == 0 ? "OK:already_on_rear" : "OK:refront_silent";
             }

@@ -730,13 +730,14 @@ public final class ShizukuBridge {
             String apkPath = app.getApplicationInfo().sourceDir;
             String[] helperCmd = new String[]{
                     "sh", "-c",
-                    "CLASSPATH=\"$1\" exec /system/bin/app_process /system/bin com.mirearpet.RearShellHelper \"$2\" \"$3\" \"$4\" \"$5\"",
+                    "CLASSPATH=\"$1\" exec /system/bin/app_process /system/bin com.mirearpet.RearShellHelper \"$2\" \"$3\" \"$4\" \"$5\" \"$6\"",
                     "_",
                     apkPath,
                     mode,
                     app.getPackageName(),
                     String.valueOf(displayId),
-                    url
+                    url,
+                    force && !coldStart ? "notification" : "automatic"
             };
             ShellResult res = runShellSync(helperCmd, 12000L, allowed);
             String out = res.output == null ? "" : res.output.trim();

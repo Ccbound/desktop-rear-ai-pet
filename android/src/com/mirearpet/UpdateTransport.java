@@ -125,8 +125,15 @@ final class UpdateTransport {
                     if (status != 200) throw new IOException("HTTP " + status);
                     if (!metadata) {
                         String type = conn.getContentType();
-                        if (type != null && type.toLowerCase(java.util.Locale.ROOT).startsWith("text/")) {
-                            throw new IOException("下载线路返回文本页面");
+                        if (type != null) {
+                            String mime = type.split(";", 2)[0].trim().toLowerCase(java.util.Locale.ROOT);
+                            if (mime.startsWith("text/") || mime.equals("application/json") || mime.endsWith("+json")) {
+                                throw new AppUpdater.ValidationException("下载线路返回的文件不是 APK，请稍后重试。");
+                            }
+                        }
+                        long length = conn.getContentLengthLong();
+                        if (length >= 0 && !AppUpdater.isAllowedApkSize(length)) {
+                            throw new AppUpdater.ValidationException("服务器返回的安装包大小异常，请重新检查更新。");
                         }
                     }
                     connected = true;
@@ -219,10 +226,30 @@ final class UpdateTransport {
             }
         }
         if (!metadata) {
-            Request winner = raceSources(sources, null, false, version, Request::open, Request::cancel, raceDeadline);
-            T result = download(winner, reader, discard);
-            prefs.edit().putString(key, winner.source.id).apply();
-            return result;
+            Exception failure = null;
+            while (!sources.isEmpty()) {
+                Request winner;
+                try {
+                    winner = raceSources(sources, null, false, version, Request::open, Request::cancel, raceDeadline);
+                } catch (Exception e) {
+                    if (e instanceof InterruptedException || failure == null || e instanceof AppUpdater.ValidationException) throw e;
+                    throw failure;
+                }
+                try {
+                    T result = download(winner, reader, discard);
+                    prefs.edit().putString(key, winner.source.id).apply();
+                    return result;
+                } catch (InterruptedException e) {
+                    throw e;
+                } catch (Exception e) {
+                    failure = e;
+                    sources.remove(winner.source);
+                    if (winner.source.id.equals(prefs.getString(key, null))) prefs.edit().remove(key).apply();
+                    DiagLog.log("Update", "APK 来源 " + winner.source.id + " 下载或校验失败 " + e.getMessage());
+                    raceDeadline = SystemClock.elapsedRealtime() + DEADLINE_MS;
+                }
+            }
+            throw failure;
         }
         Source fallback = cdn == null ? null : new Source(cdn, "", "jsdelivr");
         return raceSources(sources, fallback, true, version, (request, json, v) -> {

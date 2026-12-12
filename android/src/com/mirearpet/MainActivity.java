@@ -162,6 +162,7 @@ public class MainActivity extends Activity
     private String activeServerUrl = "";
     private String pcConnectedDisplay = "";
     private int pcProbeSeq = 0;
+    private int pcDiscoverySeq = 0;
     private boolean updatingUrlInputProgrammatically = false;
     private boolean urlDraftDirty = false;
     private int urlDraftEditGen = 0;
@@ -899,7 +900,9 @@ public class MainActivity extends Activity
         pcConnectedCapsule.addView(pcSwitchToggle);
 
         pcConnectedCapsule.setOnClickListener(v -> {
-            setUrlInputProgrammatically(activeServerUrl);
+            if (!urlDraftDirty) {
+                setUrlInputProgrammatically(activeServerUrl);
+            }
             pcManualEditOpen = true;
             refreshPcUi();
         });
@@ -965,6 +968,11 @@ public class MainActivity extends Activity
         urlInput.setBackground(roundedBg(Color.parseColor("#0A0E16"), Color.parseColor("#2B3B52"), 10));
         urlInput.setPadding(dp(12), dp(9), dp(12), dp(9));
         setUrlInputProgrammatically(activeServerUrl);
+        urlInput.setOnFocusChangeListener((v, hasFocus) -> {
+            if (hasFocus && pcEditorCard != null && pcEditorCard.getVisibility() == View.VISIBLE) {
+                pcManualEditOpen = true;
+            }
+        });
         urlInput.addTextChangedListener(new TextWatcher() {
             @Override
             public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
@@ -979,6 +987,9 @@ public class MainActivity extends Activity
                 String draftNorm = normalizeUrlForCompare(s != null ? s.toString() : "");
                 String activeNorm = normalizeUrlForCompare(activeServerUrl);
                 urlDraftDirty = !draftNorm.equals(activeNorm);
+                if (urlDraftDirty || (pcEditorCard != null && pcEditorCard.getVisibility() == View.VISIBLE)) {
+                    pcManualEditOpen = true;
+                }
             }
         });
         LinearLayout.LayoutParams urlLp = new LinearLayout.LayoutParams(
@@ -1634,7 +1645,13 @@ public class MainActivity extends Activity
             svc.putExtra("display_id", ShizukuBridge.detectRearDisplayId(this));
             svc.putExtra(PREF_ECO_FACEDOWN, prefs.getBoolean(PREF_ECO_FACEDOWN, true));
             try {
-                startForegroundService(svc);
+                ComponentName started = startForegroundService(svc);
+                if (started == null) {
+                    DiagLog.log("Guard", "启动后台常驻返回空 ComponentName");
+                    if (toastOnResult) showToast("系统未能启动后台常驻服务，请稍后重试");
+                    refreshStatusUi();
+                    return false;
+                }
                 if (toastOnResult) showToast("已开启自动保持背屏常驻");
                 return true;
             } catch (IllegalStateException | SecurityException e) {
@@ -2210,6 +2227,9 @@ public class MainActivity extends Activity
     private void commitActiveServerUrl(String newUrl, boolean syncInputBox) {
         String norm = normalizeServerUrl(newUrl);
         activeServerUrl = norm;
+        urlDraftEditGen++;
+        pcDiscoverySeq++;
+        pcProbeSeq++;
         DiagLog.setServerUrl(norm);
         prefs.edit()
                 .putString("url", norm)
@@ -2251,6 +2271,7 @@ public class MainActivity extends Activity
     }
 
     private void startDiscovery(boolean userInitiated) {
+        final int discoverySeq = ++pcDiscoverySeq;
         final int editGenAtStart = urlDraftEditGen;
         pcSearching = true;
         refreshPcUi();
@@ -2259,19 +2280,25 @@ public class MainActivity extends Activity
         }
 
         LanDiscovery.discoverAsync(hosts -> {
-            if (isDestroyed() || isFinishing()) return;
+            if (isDestroyed() || isFinishing() || discoverySeq != pcDiscoverySeq) return;
             lastHosts = hosts;
             pcSearching = false;
 
+            boolean editorFocused = pcEditorCard != null
+                    && pcEditorCard.getVisibility() == View.VISIBLE
+                    && urlInput != null && urlInput.hasFocus();
             boolean userEditing = (urlDraftEditGen != editGenAtStart)
                     || urlDraftDirty
-                    || (pcManualEditOpen && urlInput != null && urlInput.hasFocus());
+                    || pcManualEditOpen
+                    || editorFocused;
 
             LanDiscovery.DiscoveredHost matched = findMatchingHost(hosts, activeServerUrl);
             if (matched != null) {
                 pcVerifiedConnected = true;
                 pcConnectedDisplay = formatDiscoveredLabel(matched);
-                if (!userInitiated && !userEditing) {
+                if (urlDraftDirty || editorFocused) {
+                    pcManualEditOpen = true;
+                } else if (!userInitiated && !userEditing) {
                     pcManualEditOpen = false;
                 }
             } else if (hosts != null && hosts.size() == 1
@@ -2376,9 +2403,13 @@ public class MainActivity extends Activity
                 if (finalOk) {
                     pcVerifiedConnected = true;
                     pcConnectedDisplay = finalLabel;
-                    boolean userEditingDraft = urlDraftDirty
-                            || (!manualSave && pcManualEditOpen && urlInput != null && urlInput.hasFocus());
-                    if (!userEditingDraft) {
+                    boolean editorFocused = !manualSave
+                            && pcEditorCard != null
+                            && pcEditorCard.getVisibility() == View.VISIBLE
+                            && urlInput != null && urlInput.hasFocus();
+                    if (urlDraftDirty || editorFocused) {
+                        pcManualEditOpen = true;
+                    } else if (manualSave || !pcManualEditOpen) {
                         pcManualEditOpen = false;
                     }
                     checkForUpdate(false, true);
@@ -2404,7 +2435,12 @@ public class MainActivity extends Activity
 
     private void refreshPcUi() {
         if (pcConnectedCapsule == null || pcEditorCard == null) return;
-        boolean showCompactCapsule = pcVerifiedConnected && !pcManualEditOpen;
+        boolean editorFocused = pcEditorCard.getVisibility() == View.VISIBLE
+                && urlInput != null && urlInput.hasFocus();
+        boolean showCompactCapsule = pcVerifiedConnected
+                && !pcManualEditOpen
+                && !urlDraftDirty
+                && !editorFocused;
         pcConnectedCapsule.setVisibility(showCompactCapsule ? View.VISIBLE : View.GONE);
         pcEditorCard.setVisibility(showCompactCapsule ? View.GONE : View.VISIBLE);
 
@@ -2460,6 +2496,7 @@ public class MainActivity extends Activity
                 if (urlInput != null) {
                     urlInput.clearFocus();
                 }
+                pcSearching = false;
                 pcVerifiedConnected = true;
                 pcConnectedDisplay = formatDiscoveredLabel(h);
                 pcManualEditOpen = false;

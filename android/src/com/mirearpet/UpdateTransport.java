@@ -24,12 +24,20 @@ final class UpdateTransport {
     private static final int READ_MS = 6000;
     private static final int DEADLINE_MS = 12000;
     private static final int HEDGE_MS = 1200;
+    private static final int DOWNLOAD_MS = 60000;
+    private static final int CDN_FALLBACK_MS = 2500;
     private static final String[] MIRRORS = {
             "https://ghfast.top/", "https://gh-proxy.com/", "https://ghproxy.net/",
             "https://mirror.ghproxy.com/", ""
     };
-    private static final ExecutorService IO = Executors.newCachedThreadPool();
-    private static final ScheduledExecutorService DEADLINES = Executors.newSingleThreadScheduledExecutor();
+    private static final ExecutorService IO = Executors.newCachedThreadPool(r -> daemon(r, "UpdateHttp"));
+    private static final ScheduledExecutorService DEADLINES = Executors.newSingleThreadScheduledExecutor(r -> daemon(r, "UpdateDeadline"));
+
+    private static Thread daemon(Runnable task, String name) {
+        Thread thread = new Thread(task, name);
+        thread.setDaemon(true);
+        return thread;
+    }
 
     interface Reader<T> {
         T read(Request request, InputStream in, long length) throws Exception;
@@ -49,22 +57,19 @@ final class UpdateTransport {
 
     static boolean isGitHubUrl(URL url) {
         if (!"https".equals(url.getProtocol())) return false;
-        String host = url.getHost();
-        return "github.com".equalsIgnoreCase(host)
-                || "objects.githubusercontent.com".equalsIgnoreCase(host)
-                || "release-assets.githubusercontent.com".equalsIgnoreCase(host)
-                || "raw.githubusercontent.com".equalsIgnoreCase(host);
+        String host = url.getHost().toLowerCase(java.util.Locale.ROOT);
+        return host.equals("github.com") || host.endsWith(".githubusercontent.com");
     }
 
     static final class Request {
         private final Source source;
-        private final long deadline = SystemClock.elapsedRealtime() + DEADLINE_MS;
+        private volatile long deadline;
         private volatile HttpURLConnection connection;
         private volatile boolean cancelled;
-        volatile boolean responding;
 
-        Request(Source source) {
+        Request(Source source, long deadline) {
             this.source = source;
+            this.deadline = deadline;
         }
 
         int timeout(int limit) throws IOException {
@@ -87,7 +92,7 @@ final class UpdateTransport {
             if (current != null) IO.execute(current::disconnect);
         }
 
-        <T> T fetch(boolean metadata, String version, Reader<T> reader) throws Exception {
+        Request open(boolean metadata, String version) throws Exception {
             URL url = new URL(source.url);
             boolean requireHttps = "https".equals(url.getProtocol());
             for (int redirects = 0; redirects <= 5; redirects++) {
@@ -97,6 +102,7 @@ final class UpdateTransport {
                 }
                 HttpURLConnection conn = (HttpURLConnection) url.openConnection();
                 connection = conn;
+                boolean connected = false;
                 try {
                     conn.setInstanceFollowRedirects(false);
                     conn.setConnectTimeout(timeout(CONNECT_MS));
@@ -117,15 +123,30 @@ final class UpdateTransport {
                         continue;
                     }
                     if (status != 200) throw new IOException("HTTP " + status);
-                    try (InputStream in = conn.getInputStream()) {
-                        return reader.read(this, in, conn.getContentLengthLong());
+                    if (!metadata) {
+                        String type = conn.getContentType();
+                        if (type != null && type.toLowerCase(java.util.Locale.ROOT).startsWith("text/")) {
+                            throw new IOException("下载线路返回文本页面");
+                        }
                     }
+                    connected = true;
+                    return this;
                 } finally {
-                    connection = null;
-                    conn.disconnect();
+                    if (!connected) {
+                        connection = null;
+                        conn.disconnect();
+                    }
                 }
             }
             throw new IOException("重定向次数过多，请重试");
+        }
+
+        <T> T consume(Reader<T> reader) throws Exception {
+            HttpURLConnection conn = connection;
+            conn.setReadTimeout(timeout(READ_MS));
+            try (InputStream in = conn.getInputStream()) {
+                return reader.read(this, in, conn.getContentLengthLong());
+            }
         }
     }
 
@@ -135,10 +156,11 @@ final class UpdateTransport {
         private T result;
         private boolean closed;
         private boolean completed;
+        private boolean transferred;
         volatile Exception error;
 
-        Attempt(Source source, Consumer<T> discard) {
-            request = new Request(source);
+        Attempt(Source source, long deadline, Consumer<T> discard) {
+            request = new Request(source, deadline);
             this.discard = discard;
         }
 
@@ -156,13 +178,14 @@ final class UpdateTransport {
         synchronized T take() {
             T value = result;
             result = null;
+            transferred = value == request;
             return value;
         }
 
         synchronized void close() {
             if (closed) return;
             closed = true;
-            request.cancel();
+            if (!transferred) request.cancel();
             if (result != null) discard.accept(result);
             result = null;
         }
@@ -171,96 +194,150 @@ final class UpdateTransport {
     }
 
     static <T> T fetch(String url, boolean metadata, String version, Reader<T> reader, Consumer<T> discard) throws Exception {
-        BlockingQueue<Attempt<T>> finished = new LinkedBlockingQueue<>();
-        Attempt<T> attempt = start(new Source(url, "", ""), metadata, version, reader, discard, finished);
-        try {
-            if (finished.poll(DEADLINE_MS, TimeUnit.MILLISECONDS) == null) throw new SocketTimeoutException();
-            T result = attempt.take();
-            if (result != null) return result;
-            throw attempt.error;
-        } finally {
-            attempt.deadline.cancel(false);
-            attempt.close();
+        long deadline = SystemClock.elapsedRealtime() + DEADLINE_MS;
+        Source source = new Source(url, "", "");
+        if (!metadata) {
+            Request request = raceSources(java.util.Collections.singletonList(source), null, false, version,
+                    Request::open, Request::cancel, deadline);
+            return download(request, reader, discard);
         }
+        return raceSources(java.util.Collections.singletonList(source), null, true, version,
+                (request, json, v) -> request.open(json, v).consume(reader), discard, deadline);
     }
 
     static <T> T race(SharedPreferences prefs, String url, String cdn, boolean metadata,
                       String version, Reader<T> reader, Consumer<T> discard) throws Exception {
+        long raceDeadline = SystemClock.elapsedRealtime() + DEADLINE_MS;
         String key = metadata ? "metadata_source" : "apk_source";
         List<Source> sources = new ArrayList<>();
-        if (cdn != null) sources.add(new Source(cdn, "", "jsdelivr"));
         for (String prefix : MIRRORS) sources.add(new Source(prefix + url, prefix, prefix));
-        String remembered = prefs.getString(key, metadata ? "jsdelivr" : MIRRORS[0]);
+        String remembered = prefs.getString(key, metadata ? "" : MIRRORS[0]);
         for (int i = 0; i < sources.size(); i++) {
             if (sources.get(i).id.equals(remembered)) {
                 sources.add(0, sources.remove(i));
                 break;
             }
         }
-        // Include direct in the first wave even when the remembered source is a mirror.
-        for (int i = 1; i < sources.size(); i++) {
-            if (sources.get(i).id.isEmpty()) {
-                sources.add(1, sources.remove(i));
-                break;
-            }
+        if (!metadata) {
+            Request winner = raceSources(sources, null, false, version, Request::open, Request::cancel, raceDeadline);
+            T result = download(winner, reader, discard);
+            prefs.edit().putString(key, winner.source.id).apply();
+            return result;
         }
+        Source fallback = cdn == null ? null : new Source(cdn, "", "jsdelivr");
+        return raceSources(sources, fallback, true, version, (request, json, v) -> {
+            T result = request.open(json, v).consume(reader);
+            request.timeout(1);
+            return result;
+        }, discard, raceDeadline, id -> prefs.edit().putString(key, id).apply());
+    }
+
+    private interface Operation<T> {
+        T execute(Request request, boolean metadata, String version) throws Exception;
+    }
+
+    private static <T> T raceSources(List<Source> sources, Source fallback, boolean metadata, String version,
+                                     Operation<T> operation, Consumer<T> discard, long deadline) throws Exception {
+        return raceSources(sources, fallback, metadata, version, operation, discard, deadline, ignored -> {});
+    }
+
+    private static <T> T raceSources(List<Source> sources, Source fallback, boolean metadata, String version,
+                                     Operation<T> operation, Consumer<T> discard, long deadline,
+                                     Consumer<String> remember) throws Exception {
         BlockingQueue<Attempt<T>> finished = new LinkedBlockingQueue<>();
         List<Attempt<T>> attempts = new ArrayList<>();
-        Exception last = new SocketTimeoutException();
-        Exception invalid = null;
-        int completed = 0;
+        Exception failure = new SocketTimeoutException();
+        int remainingSources = sources.size();
+        long primaryDeadline = fallback == null ? deadline : deadline - CDN_FALLBACK_MS;
         try {
-            Attempt<T> first = start(sources.get(0), metadata, version, reader, discard, finished);
-            attempts.add(first);
-            Attempt<T> done = finished.poll(HEDGE_MS, TimeUnit.MILLISECONDS);
-            if (done == null && first.request.responding) {
-                done = finished.poll(DEADLINE_MS - HEDGE_MS, TimeUnit.MILLISECONDS);
+            attempts.add(start(sources.get(0), primaryDeadline, metadata, version, operation, discard, finished));
+            Attempt<T> ready = poll(finished, Math.min(primaryDeadline, SystemClock.elapsedRealtime() + HEDGE_MS));
+            if (ready != null) {
+                T value = ready.take();
+                if (value != null) {
+                    remember.accept(ready.request.source.id);
+                    return value;
+                }
+                failure = ready.error;
+                remainingSources--;
             }
-            while (true) {
-                if (done != null) {
-                    completed++;
-                    T result = done.take();
-                    if (result != null) {
-                        prefs.edit().putString(key, done.request.source.id).apply();
-                        return result;
-                    }
-                    if (done.error != null) {
-                        last = done.error;
-                        if (done.error instanceof AppUpdater.ValidationException) invalid = done.error;
-                    }
+            for (int i = 1; i < sources.size(); i++) {
+                attempts.add(start(sources.get(i), primaryDeadline, metadata, version, operation, discard, finished));
+            }
+            while (remainingSources-- > 0) {
+                ready = poll(finished, primaryDeadline);
+                if (ready == null) break;
+                T value = ready.take();
+                if (value != null) {
+                    remember.accept(ready.request.source.id);
+                    return value;
                 }
-                int limit = attempts.size() == 1 ? Math.min(5, sources.size())
-                        : completed >= attempts.size() ? sources.size() : attempts.size();
-                while (attempts.size() < limit) {
-                    attempts.add(start(sources.get(attempts.size()), metadata, version, reader, discard, finished));
-                }
-                if (completed >= sources.size()) throw invalid != null ? invalid : last;
-                done = finished.poll(DEADLINE_MS + 100L, TimeUnit.MILLISECONDS);
-                if (done == null) throw invalid != null ? invalid : last;
+                if (!(failure instanceof AppUpdater.ValidationException)) failure = ready.error;
             }
         } finally {
-            for (Attempt<T> attempt : attempts) {
-                attempt.deadline.cancel(false);
-                attempt.close();
+            closeAttempts(attempts);
+        }
+        if (fallback == null || SystemClock.elapsedRealtime() >= deadline) throw failure;
+        Attempt<T> attempt = start(fallback, deadline, metadata, version, operation, discard, finished);
+        try {
+            while (true) {
+                Attempt<T> ready = poll(finished, deadline);
+                if (ready == null) throw failure;
+                if (ready != attempt) continue;
+                T value = ready.take();
+                if (value != null) return value;
+                throw ready.error;
             }
+        } finally {
+            attempt.deadline.cancel(false);
+            attempt.close();
         }
     }
 
-    private static <T> Attempt<T> start(Source source, boolean metadata, String version,
-                                        Reader<T> reader, Consumer<T> discard,
+    private static <T> Attempt<T> poll(BlockingQueue<Attempt<T>> finished, long deadline) throws InterruptedException {
+        long left = deadline - SystemClock.elapsedRealtime();
+        return left <= 0 ? finished.poll() : finished.poll(left, TimeUnit.MILLISECONDS);
+    }
+
+    private static <T> void closeAttempts(List<Attempt<T>> attempts) {
+        for (Attempt<T> attempt : attempts) {
+            attempt.deadline.cancel(false);
+            attempt.close();
+        }
+    }
+
+    private static <T> T download(Request winner, Reader<T> reader, Consumer<T> discard) throws Exception {
+        winner.deadline = SystemClock.elapsedRealtime() + DOWNLOAD_MS;
+        ScheduledFuture<?> stop = DEADLINES.schedule(winner::cancel, DOWNLOAD_MS, TimeUnit.MILLISECONDS);
+        T result = null;
+        try {
+            result = winner.consume(reader);
+            winner.timeout(1);
+            return result;
+        } catch (Exception e) {
+            if (result != null) discard.accept(result);
+            throw e;
+        } finally {
+            stop.cancel(false);
+            winner.cancel();
+        }
+    }
+
+    private static <T> Attempt<T> start(Source source, long deadline, boolean metadata, String version,
+                                        Operation<T> operation, Consumer<T> discard,
                                         BlockingQueue<Attempt<T>> finished) {
-        Attempt<T> attempt = new Attempt<>(source, discard);
+        Attempt<T> attempt = new Attempt<>(source, deadline, discard);
         attempt.deadline = DEADLINES.schedule(() -> {
             if (attempt.complete(null, new SocketTimeoutException())) {
                 attempt.request.cancel();
                 finished.offer(attempt);
             }
-        }, DEADLINE_MS, TimeUnit.MILLISECONDS);
+        }, Math.max(0, deadline - SystemClock.elapsedRealtime()), TimeUnit.MILLISECONDS);
         IO.execute(() -> {
             T value = null;
-            Exception failure = null;
+            Exception failure = new IOException("请求未完成");
             try {
-                value = attempt.request.fetch(metadata, version, reader);
+                value = operation.execute(attempt.request, metadata, version);
             } catch (Exception e) {
                 failure = e;
                 DiagLog.log("Update", "来源 " + source.id + " 请求失败 " + e.getMessage());

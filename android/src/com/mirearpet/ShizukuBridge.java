@@ -710,10 +710,11 @@ public final class ShizukuBridge {
     private static void runRearGuard(Context ctx, String url, int displayId, long guardGen,
                                      boolean force, String mode, LaunchCallback cb) {
         final Context app = ctx.getApplicationContext();
-        boolean rebuild = "guard_rebuild".equals(mode);
+        boolean coldStart = !"guard_repin".equals(mode);
         BooleanSupplier allowed = () -> displayId == 1 && !isProjectionInFlight()
                 && RearGuardService.canGuardRun(guardGen, force)
-                && (!rebuild || frontIsOffAndLocked(app));
+                && (force || isDisplayAwake(app, displayId))
+                && (!coldStart || frontIsOffAndLocked(app));
         EXEC.execute(() -> {
             if (!allowed.getAsBoolean()) {
                 postCallback(cb, false, "守护状态已变更");

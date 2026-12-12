@@ -99,7 +99,6 @@ public final class AppUpdater {
     private static final class Installation {
         final String target;
         final InstallCallback callback;
-        final long startedAt = SystemClock.elapsedRealtime();
         volatile long committedAt;
         volatile int sessionId = -1;
         volatile boolean waitingPermission;
@@ -117,7 +116,7 @@ public final class AppUpdater {
 
         boolean current() { return INSTALLING_PACKAGES.get(target) == this; }
 
-        void finish(boolean ok, String detail) {
+        synchronized void finish(boolean ok, String detail) {
             if (!INSTALLING_PACKAGES.remove(target, this)) return;
             if (sessionId >= 0) INSTALL_SESSIONS.remove(sessionId, this);
             if (timeout != null) MAIN.removeCallbacks(timeout);
@@ -144,7 +143,6 @@ public final class AppUpdater {
     static boolean reportInstallProgress(int sessionId, String detail) {
         Installation installation = INSTALL_SESSIONS.get(sessionId);
         if (installation == null) return false;
-        installation.confirmed = true;
         installation.callback.onProgress(detail);
         return true;
     }
@@ -158,8 +156,14 @@ public final class AppUpdater {
 
     static boolean mayConfirmInstall(Context context, int sessionId) {
         Installation installation = INSTALL_SESSIONS.get(sessionId);
-        if (installation != null) return installation.current() && !installation.confirmed;
-        return context.getPackageManager().getPackageInstaller().getSessionInfo(sessionId) != null;
+        PackageInstaller.SessionInfo session = context.getPackageManager().getPackageInstaller().getSessionInfo(sessionId);
+        if (session == null) return false;
+        if (installation == null) return true;
+        synchronized (installation) {
+            if (!installation.current() || installation.confirmed || installation.committedAt == 0) return false;
+            installation.confirmed = true;
+            return true;
+        }
     }
 
     static String installStatusMessage(int status) {
@@ -333,7 +337,8 @@ public final class AppUpdater {
                 if (json.optBoolean("apk_available") && (remoteVc > 0 ? remoteVc > localVc
                         : compareSemver(remoteVn, localVn) > 0)) {
                     return new UpdateInfo(true, localVc, localVn, remoteVc, remoteVn,
-                            validatedSha(json.optString("apk_sha256")), base + "/download/MiRearPet.apk", "lan", "");
+                            validatedSha(json.isNull("apk_sha256") ? "" : json.optString("apk_sha256", "")),
+                            base + "/download/MiRearPet.apk", "lan", "");
                 }
             } catch (Exception e) {
                 DiagLog.log("Update", "局域网检查失败 " + e.getMessage());
@@ -351,7 +356,7 @@ public final class AppUpdater {
                     throw new ValidationException("更新服务器返回的版本或下载地址无效，请稍后重试。");
                 }
                 return new UpdateInfo(remoteVc > localVc, localVc, localVn, remoteVc, remoteVn,
-                        validatedSha(json.optString("apk_sha256")), apkUrl, "github", "");
+                        validatedSha(json.isNull("apk_sha256") ? "" : json.optString("apk_sha256", "")), apkUrl, "github", "");
             }, ignored -> {});
         } catch (Exception e) {
             return new UpdateInfo(false, localVc, localVn, 0, "", "", "", "", requestError(e));
@@ -371,11 +376,11 @@ public final class AppUpdater {
     public static void onActivityResumed(Activity activity) {
         PackageInstaller installer = activity.getPackageManager().getPackageInstaller();
         java.util.List<PackageInstaller.SessionInfo> sessions = installer.getMySessions();
-        long now = SystemClock.elapsedRealtime();
         for (Installation install : INSTALLING_PACKAGES.values()) {
             if (install.waitingPermission && install.permissionPaused) {
                 install.waitingPermission = false;
                 if (activity.getPackageManager().canRequestPackageInstalls()) {
+                    rescheduleTimeout(install, installer, INSTALL_TIMEOUT_MS);
                     INSTALL.execute(install.resume);
                 } else {
                     install.finish(false, "请开启「允许来自此来源的应用」，然后再点一次安装。");
@@ -389,11 +394,7 @@ public final class AppUpdater {
                         break;
                     }
                 }
-                if (!hasSession || now - install.committedAt >= INSTALL_TIMEOUT_MS) {
-                    if (hasSession) {
-                        int id = install.sessionId;
-                        INSTALL.execute(() -> abandon(installer, id));
-                    }
+                if (!hasSession) {
                     install.finish(false, "系统安装已结束或未完成，可以重新点击安装。");
                 }
             }
@@ -416,13 +417,6 @@ public final class AppUpdater {
             return;
         }
         Context app = activity.getApplicationContext();
-        install.timeout = () -> {
-            if (!install.current()) return;
-            int id = install.sessionId;
-            install.finish(false, "安装等待超时，请回到应用重新点击安装。");
-            if (id >= 0) INSTALL.execute(() -> abandon(app.getPackageManager().getPackageInstaller(), id));
-        };
-        MAIN.postDelayed(install.timeout, Math.max(0, INSTALL_TIMEOUT_MS - (SystemClock.elapsedRealtime() - install.startedAt)));
         install.progress("正在准备安装包…");
         INSTALL.execute(() -> {
             try {
@@ -435,6 +429,7 @@ public final class AppUpdater {
                         install.finish(false, "安装包已下载，请回到应用再点一次安装。");
                     } else if (!activity.getPackageManager().canRequestPackageInstalls()) {
                         install.waitingPermission = true;
+                        rescheduleTimeout(install, app.getPackageManager().getPackageInstaller(), INSTALL_TIMEOUT_MS);
                         install.callback.onProgress("请在系统设置中允许安装，返回后继续…");
                         try {
                             activity.startActivity(new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
@@ -443,6 +438,7 @@ public final class AppUpdater {
                             install.finish(false, "请在系统设置中允许本应用安装未知来源应用，返回后重试。");
                         }
                     } else {
+                        rescheduleTimeout(install, app.getPackageManager().getPackageInstaller(), INSTALL_TIMEOUT_MS);
                         INSTALL.execute(install.resume);
                     }
                 });
@@ -451,6 +447,30 @@ public final class AppUpdater {
                 MAIN.post(() -> install.finish(false, requestError(e)));
             }
         });
+    }
+
+    private static void rescheduleTimeout(Installation install, PackageInstaller installer, long delay) {
+        synchronized (install) {
+            if (!install.current()) return;
+            if (install.timeout != null) MAIN.removeCallbacks(install.timeout);
+            install.timeout = new Runnable() {
+                @Override public void run() {
+                    synchronized (install) {
+                        if (!install.current() || install.timeout != this) return;
+                        int id = install.sessionId;
+                        // A confirmation dialog or verification can still own an active session.
+                        PackageInstaller.SessionInfo info = id < 0 ? null : installer.getSessionInfo(id);
+                        if (info != null && info.isActive()) {
+                            rescheduleTimeout(install, installer, INSTALL_TIMEOUT_MS);
+                            return;
+                        }
+                        if (info != null) abandon(installer, id);
+                        install.finish(false, "安装等待超时，请回到应用重新点击安装。");
+                    }
+                }
+            };
+            MAIN.postDelayed(install.timeout, delay);
+        }
     }
 
     private static File getCachedOrDownload(Context app, String url, UpdateInfo expected, Installation install) throws Exception {
@@ -495,13 +515,15 @@ public final class AppUpdater {
                 int count;
                 while ((count = req.read(in, buffer)) != -1) {
                     if (!install.current()) throw new IOException("安装请求已结束");
-                    if (total == 0 && count >= 2 && (buffer[0] != 'P' || buffer[1] != 'K')) {
+                    if (count == 0) continue;
+                    boolean invalidHeader = (total == 0 && (buffer[0] != 'P' || (count >= 2 && buffer[1] != 'K')))
+                            || (total == 1 && buffer[0] != 'K');
+                    if (invalidHeader) {
                         throw new ValidationException("下载线路返回的文件不是 APK，请稍后重试。");
                     }
                     total += count;
                     if (total > MAX_DOWNLOAD_BYTES) throw new ValidationException("下载的安装包超过 32 MB，请重新检查更新。");
                     out.write(buffer, 0, count);
-                    if (total >= 2) req.responding = true;
                     install.bytes(total, length);
                 }
             }
@@ -587,10 +609,13 @@ public final class AppUpdater {
                 int flags = PendingIntent.FLAG_UPDATE_CURRENT;
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) flags |= PendingIntent.FLAG_MUTABLE;
                 PendingIntent pi = PendingIntent.getBroadcast(app, sessionId, result, flags);
-                install.sessionId = sessionId;
-                INSTALL_SESSIONS.put(sessionId, install);
-                if (!install.current()) return;
-                install.committedAt = SystemClock.elapsedRealtime();
+                synchronized (install) {
+                    if (!install.current()) return;
+                    install.sessionId = sessionId;
+                    INSTALL_SESSIONS.put(sessionId, install);
+                    install.committedAt = SystemClock.elapsedRealtime();
+                    rescheduleTimeout(install, installer, INSTALL_TIMEOUT_MS);
+                }
                 session.commit(pi.getIntentSender());
                 committed = true;
                 install.progress("已提交安装请求，等待系统确认…");

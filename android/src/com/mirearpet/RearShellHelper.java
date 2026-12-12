@@ -102,7 +102,7 @@ public final class RearShellHelper {
                     System.out.println("FAIL:invalid_rear_display");
                     System.exit(2);
                 } else if ("guard_repin".equals(mode)) {
-                    System.out.println(refront(atm, atmClass, getRoots, moveRoot, pkg, url));
+                    System.out.println(refront(atm, atmClass, getRoots, pkg, url));
                 } else {
                     System.out.println(startStrictRear(atm, atmClass, getRoots, pkg, url, false,
                             "guard_rebuild".equals(mode)));
@@ -261,7 +261,7 @@ public final class RearShellHelper {
                             System.out.flush();
                             continue;
                         }
-                        String result = refront(atm, atmClass, getRoots, moveRoot, pkg, null);
+                        String result = refront(atm, atmClass, getRoots, pkg, null);
                         System.out.println("LOG:lock_refront=" + result);
                     } catch (Throwable t) {
                         System.out.println("LOG:lock_refront_err=" + oneLine(String.valueOf(t.getMessage()), 140));
@@ -308,7 +308,7 @@ public final class RearShellHelper {
         return args;
     }
 
-    private static String refront(Object atm, Class<?> atmClass, Method getRoots, Method moveRoot,
+    private static String refront(Object atm, Class<?> atmClass, Method getRoots,
                                   String pkg, String url) throws Exception {
         for (int attempt = 0; attempt <= 2; attempt++) {
             String blocker = findYieldBlocker(atm, getRoots, pkg, 1);
@@ -317,21 +317,19 @@ public final class RearShellHelper {
             if (task == null) return "OK:no_rear_task";
             if (task.displayId != 1) return removeWrongDisplay(atm, atmClass, task);
             if (task.visible) {
-                wakeDisplay(1);
                 return attempt == 0 ? "OK:already_on_rear" : "OK:refront_silent";
             }
             if (attempt == 2) break;
-            wakeDisplay(1);
             task = findTask(atm, getRoots, pkg, "RearPetActivity");
             if (task == null) return "OK:no_rear_task";
             if (task.displayId != 1) return removeWrongDisplay(atm, atmClass, task);
             blocker = findYieldBlocker(atm, getRoots, pkg, 1);
             if (blocker != null) return "OK:yield:" + blocker;
             tryMoveTaskToFront(task.rootId, 1);
-            try { moveRoot.invoke(atm, task.rootId, 1); } catch (ReflectiveOperationException ignored) {}
             trySetFocusedRootTask(atm, atmClass, task.rootId);
             SystemClock.sleep(220);
         }
+        if (!frontIsOffAndLocked()) return "OK:refront_pending:display=1";
         return startStrictRear(atm, atmClass, getRoots, pkg, url, true, false);
     }
 
@@ -362,11 +360,26 @@ public final class RearShellHelper {
         }
     }
 
+    private static boolean callIsActive() {
+        try {
+            IBinder binder = (IBinder) Class.forName("android.os.ServiceManager")
+                    .getMethod("getService", String.class).invoke(null, "audio");
+            Object audio = Class.forName("android.media.IAudioService$Stub").getMethod("asInterface", IBinder.class)
+                    .invoke(null, binder);
+            int mode = (Integer) Class.forName("android.media.IAudioService").getMethod("getMode").invoke(audio);
+            return mode != android.media.AudioManager.MODE_NORMAL;
+        } catch (ReflectiveOperationException | RuntimeException e) {
+            System.out.println("LOG:guard_audio_check_failed " + e);
+            return true;
+        }
+    }
+
     private static String startStrictRear(Object atm, Class<?> atmClass, Method getRoots, String pkg,
                                           String url, boolean refront, boolean rebuild) throws Exception {
         String blocker = findYieldBlocker(atm, getRoots, pkg, 1);
         if (blocker != null) return "OK:yield:" + blocker;
-        if (rebuild && !frontIsOffAndLocked()) return "OK:yield:front_not_off_locked";
+        if (callIsActive()) return "OK:yield:call_active";
+        if (!frontIsOffAndLocked()) return "OK:yield:front_not_off_locked";
         TaskInfo task = findTask(atm, getRoots, pkg, "RearPetActivity");
         if (task != null && task.displayId != 1) return removeWrongDisplay(atm, atmClass, task);
         if (refront && task == null) return "OK:no_rear_task";
@@ -380,12 +393,13 @@ public final class RearShellHelper {
                 "am", "start", "--display", "1", "-n", pkg + "/.RearPetActivity",
                 "--activity-reorder-to-front", "--activity-single-top",
                 "--ez", "strict_rear", "true", "--ei", "target_display", "1"));
-        if (rebuild) java.util.Collections.addAll(cmd, "--ez", "locked_rebuild", "true");
+        java.util.Collections.addAll(cmd, "--ez", "locked_rebuild", "true");
         if (url != null && !url.isEmpty()) java.util.Collections.addAll(cmd, "--es", "url", url);
         blocker = findYieldBlocker(atm, getRoots, pkg, 1);
         if (blocker != null) return "OK:yield:" + blocker;
         if (getDisplayInfo(1) == null) return "FAIL:rear_display_missing";
-        if (rebuild && !frontIsOffAndLocked()) return "OK:yield:front_not_off_locked";
+        if (callIsActive()) return "OK:yield:call_active";
+        if (!frontIsOffAndLocked()) return "OK:yield:front_not_off_locked";
         String out = runCmd(cmd.toArray(new String[0]));
         System.out.println("LOG:strict_rear_start=" + oneLine(out));
         long deadline = SystemClock.elapsedRealtime() + 1400L;

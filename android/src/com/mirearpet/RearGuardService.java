@@ -25,19 +25,57 @@ import android.media.AudioManager;
 import android.view.Display;
 
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.List;
 import java.util.Set;
 
 /**
  * Runs Display-1 recovery from display, camera and sensor events with a low-frequency watchdog.
  */
 public class RearGuardService extends Service implements ShizukuBridge.Listener {
+    public interface StateListener {
+        void onGuardStateChanged();
+    }
+
     public static final String ACTION_START = "com.mirearpet.GUARD_START";
     public static final String ACTION_STOP = "com.mirearpet.GUARD_STOP";
     public static final String ACTION_REPIN_NOW = "com.mirearpet.GUARD_REPIN_NOW";
     public static final String ACTION_UPDATE_CONFIG = "com.mirearpet.GUARD_UPDATE_CONFIG";
     public static volatile boolean isRunning = false;
     private static volatile RearGuardService activeInstance = null;
+    private static final Handler MAIN_HANDLER = new Handler(Looper.getMainLooper());
+    private static final List<StateListener> STATE_LISTENERS = new CopyOnWriteArrayList<>();
+
+    public static void addStateListener(StateListener l) {
+        if (l != null && !STATE_LISTENERS.contains(l)) {
+            STATE_LISTENERS.add(l);
+        }
+    }
+
+    public static void removeStateListener(StateListener l) {
+        STATE_LISTENERS.remove(l);
+    }
+
+    private static void notifyStateListeners() {
+        MAIN_HANDLER.post(() -> {
+            for (StateListener l : STATE_LISTENERS) {
+                try {
+                    l.onGuardStateChanged();
+                } catch (Throwable ignored) {}
+            }
+        });
+    }
+
+    static long currentGuardGen() {
+        RearGuardService svc = activeInstance;
+        return svc != null ? svc.guardGen : -1L;
+    }
+
+    public static boolean isGuardPaused() {
+        RearGuardService svc = activeInstance;
+        return svc != null && isRunning && (svc.rearPaused || svc.unsafeLanding);
+    }
 
     private static final String CHANNEL_ID = "mi_rear_pet_guard";
     private static final int NOTIF_ID = 8765;
@@ -429,6 +467,7 @@ public class RearGuardService extends Service implements ShizukuBridge.Listener 
             ShizukuBridge.stopRearKeepAlive();
             stopForeground(STOP_FOREGROUND_REMOVE);
             stopSelf();
+            notifyStateListeners();
             return START_NOT_STICKY;
         }
 
@@ -453,6 +492,7 @@ public class RearGuardService extends Service implements ShizukuBridge.Listener 
         boolean wasRunning = isRunning;
         isRunning = true;
         startForeground(NOTIF_ID, buildNotification());
+        notifyStateListeners();
         if (!wasRunning || previousDisplayId != guardDisplayId) {
             resetRecovery();
             updateEcoSensor();
@@ -474,6 +514,7 @@ public class RearGuardService extends Service implements ShizukuBridge.Listener 
     private void updateNotification() {
         NotificationManager nm = getSystemService(NotificationManager.class);
         if (isRunning && nm != null) nm.notify(NOTIF_ID, buildNotification());
+        notifyStateListeners();
     }
 
     private void resetRecovery() {
@@ -612,8 +653,8 @@ public class RearGuardService extends Service implements ShizukuBridge.Listener 
         NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && nm != null) {
             NotificationChannel ch = new NotificationChannel(
-                    CHANNEL_ID, "背屏 AI 桌宠守护", NotificationManager.IMPORTANCE_LOW);
-            ch.setDescription("保持背屏 AI 桌宠后台常驻，息屏或切走后自动拉回");
+                    CHANNEL_ID, "背屏桌宠后台常驻", NotificationManager.IMPORTANCE_LOW);
+            ch.setDescription("保持背屏 AI 桌宠常驻显示，被切走后自动恢复");
             nm.createNotificationChannel(ch);
         }
 
@@ -630,26 +671,26 @@ public class RearGuardService extends Service implements ShizukuBridge.Listener 
                 : new Notification.Builder(this);
 
         String subtitle = ecoFaceDownEnabled
-                ? "息屏防切走 · 贴桌自动黑屏省电 · " + guardUrl
-                : "目标背屏 d=" + guardDisplayId + " · " + guardUrl;
+                ? "自动保持背屏常驻 · 贴桌自动黑屏省电"
+                : "自动保持背屏常驻 · 背屏持续显示中";
 
-        String title = "背屏 AI 桌宠守护中";
+        String title = "背屏桌宠常驻运行中";
         PendingIntent action = openApp;
         if (!shizukuReady) {
-            title = ShizukuBridge.isBinderAlive() ? "Shizuku 需要授权" : "Shizuku 已断开";
-            subtitle = ShizukuBridge.isBinderAlive() ? "点此返回桌宠并授权" : "点此打开 Shizuku 重新启动";
+            title = ShizukuBridge.isBinderAlive() ? "需要完成 Shizuku 授权" : "Shizuku 未在运行";
+            subtitle = ShizukuBridge.isBinderAlive() ? "点此返回桌宠点击「一键授权 Shizuku」" : "点此打开 Shizuku 点击「启动」即可恢复";
             Intent manager = getPackageManager().getLaunchIntentForPackage("moe.shizuku.privileged.api");
             if (!ShizukuBridge.isBinderAlive() && manager != null) {
                 action = PendingIntent.getActivity(this, 4, manager, piFlags);
             } else if (!ShizukuBridge.isBinderAlive()) {
-                subtitle = "点此打开桌宠，安装或启动 Shizuku";
+                subtitle = "点此返回桌宠一键安装并启动 Shizuku";
             }
         } else if (rearPaused || unsafeLanding) {
-            title = "背屏桌宠已暂停";
-            subtitle = unsafeLanding ? "点此打开桌宠并重新投射" : "点此一键恢复";
+            title = "背屏桌宠已暂停显示";
+            subtitle = unsafeLanding ? "点此返回桌宠重新开启背屏" : "点此或点下方「立即拉回背屏」即可恢复";
             action = unsafeLanding ? openApp : repinIntent;
         } else if (wakeLockUnavailable) {
-            subtitle = "系统未授予背屏常亮，点此查看诊断";
+            subtitle = "系统省电限制了背屏常亮，点此打开「防掉线体检」设置";
         }
         return b.setContentTitle(title)
                 .setContentText(subtitle)
@@ -657,7 +698,7 @@ public class RearGuardService extends Service implements ShizukuBridge.Listener 
                 .setOngoing(true)
                 .setContentIntent(action)
                 .addAction(new Notification.Action.Builder(null, "立即拉回背屏", repinIntent).build())
-                .addAction(new Notification.Action.Builder(null, "停止守护", stopIntent).build())
+                .addAction(new Notification.Action.Builder(null, "停止常驻", stopIntent).build())
                 .build();
     }
 
@@ -683,6 +724,7 @@ public class RearGuardService extends Service implements ShizukuBridge.Listener 
         ShizukuBridge.removeListener(this);
         if (sensors != null) sensors.unregisterListener(ecoSensor);
         sensorRegistered = false;
+        notifyStateListeners();
         super.onDestroy();
     }
 

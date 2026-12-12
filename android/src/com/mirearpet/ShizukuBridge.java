@@ -357,8 +357,9 @@ public final class ShizukuBridge {
             synchronized (BINDER_LOCK) {
                 if (isCurrent(c)) lastError = error;
             }
+            DiagLog.log("Bridge", error);
             notifyListeners();
-            return error;
+            return "暂时无法唤起授权弹窗，请打开 Shizuku 手动允许本应用";
         }
     }
 
@@ -615,7 +616,7 @@ public final class ShizukuBridge {
     public static void launchOnRearDisplay(Context ctx, String url, int displayId, LaunchCallback cb) {
         synchronized (ShizukuBridge.class) {
             if (projectionInFlight) {
-                postCallback(cb, false, "正在投射到背屏，请稍候...");
+                postCallback(cb, false, "正在连接背屏，请稍候…");
                 return;
             }
             projectionInFlight = true;
@@ -661,27 +662,46 @@ public final class ShizukuBridge {
                     if (helperRes.ok && helperRes.output.contains("OK:")) {
                         if (!awaitRearReady(displayId, previousReadySeq)) {
                             RearPetActivity.finishRearInstanceIfRunning();
-                            postCallback(cb, false, "系统已移动背屏任务，但桌宠未在目标屏就绪，请重试");
+                            postCallback(cb, false, "背屏画面暂未就绪，请再点一次开启，并确认系统已启用妙享背屏");
                             return;
                         }
                         RearGuardService.notifyFreshProjection();
-                        postCallback(cb, true, "已成功投送到妙享背屏 (displayId=" + displayId + ")，翻到背面看看吧！");
+                        postCallback(cb, true, "背屏桌宠已开启，把手机翻到背面看看吧！");
                         return;
                     }
                     String diag = helperRes.output == null ? "" : helperRes.output.trim();
-                    if (diag.contains("FAIL:still_visible_on_front")) {
-                        postCallback(cb, false, "系统阻止了主屏切换，请重试一次或开启本应用「后台弹出界面」权限");
-                    } else {
-                        postCallback(cb, false, "背屏投射未成功（" + (diag.isEmpty() ? "请重试" : diag) + "）");
-                    }
+                    postCallback(cb, false, friendlyLaunchFailureMessage(diag));
                     return;
                 }
 
-                postCallback(cb, false, "请先启动并授权 Shizuku，再点击「一键投到妙享背屏」");
+                postCallback(cb, false, "请先完成 Shizuku 启动与授权，再点击「开启背屏桌宠」");
             } finally {
                 projectionInFlight = false;
             }
         });
+    }
+
+    private static String friendlyLaunchFailureMessage(String diag) {
+        if (diag == null || diag.isEmpty()) {
+            return "未能连接背屏，请再点一次开启重试";
+        }
+        if (diag.contains("FAIL:still_visible_on_front")) {
+            return "系统限制了切换到背屏，请在顶部「防掉线体检」中开启小米自启动与后台弹出权限后再试";
+        }
+        if (diag.contains("FAIL:wrong_display") || diag.contains("FAIL:not_on_target_display")
+                || diag.contains("FAIL:rear_display_missing") || diag.contains("FAIL:invalid_rear_display")) {
+            return "未检测到可用的小米妙享背屏，请确认手机系统设置中已开启妙享背屏功能";
+        }
+        if (diag.contains("FAIL:task_not_found") || diag.contains("FAIL:rear_start_not_visible")) {
+            return "桌宠画面未能启动，请开启本应用「自启动」和「后台弹出界面」权限后重试";
+        }
+        if (diag.contains("超时")) {
+            return "连接背屏响应超时，请打开 Shizuku 确认正在运行后再试";
+        }
+        if (diag.contains("未连接") || diag.contains("连接已变更")) {
+            return "Shizuku 服务已断开，请打开 Shizuku 点击「启动」后再试";
+        }
+        return "未能开启背屏桌宠，请重试一次（若多次失败可在底部高级设置复制诊断信息）";
     }
 
     private static boolean awaitRearReady(int displayId, long previousReadySeq) {
@@ -772,7 +792,9 @@ public final class ShizukuBridge {
             };
             ShellResult res = runShellSync(cmd, 12000L);
             DiagLog.log("Diag", "exit=" + res.exitCode + "\n" + res.output);
-            postCallback(cb, res.ok, res.ok ? "已采集系统屏幕与任务诊断日志" : "采集失败: " + res.output);
+            postCallback(cb, res.ok, res.ok
+                    ? "已采集当前状态，可点击「复制诊断信息」发送反馈"
+                    : "状态采集未完成，请确认 Shizuku 正在运行后再试");
         });
     }
 
@@ -1028,10 +1050,9 @@ public final class ShizukuBridge {
                     RearPetActivity.finishRearInstanceIfRunning();
                     if (cb != null) {
                         if (helperOk) {
-                            cb.onComplete(true, "已安全撤回并关闭背屏桌宠");
+                            cb.onComplete(true, "已停止背屏桌宠");
                         } else {
-                            cb.onComplete(false, "撤回背屏任务未确认完成，已尝试关闭本地实例（"
-                                    + (out.isEmpty() ? ("exit=" + res.exitCode) : out) + "）");
+                            cb.onComplete(false, "已停止背屏桌宠（若背屏仍有画面，亮屏锁屏一次即可恢复）");
                         }
                     }
                 });
@@ -1041,7 +1062,7 @@ public final class ShizukuBridge {
             MAIN.post(() -> {
                 RearPetActivity.finishRearInstanceIfRunning();
                 if (cb != null) {
-                    cb.onComplete(true, hadLocal ? "已关闭本地背屏桌宠实例" : "当前未运行背屏桌宠");
+                    cb.onComplete(true, hadLocal ? "已停止背屏桌宠" : "背屏桌宠当前未在运行");
                 }
             });
         });

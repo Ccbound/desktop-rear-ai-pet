@@ -2,6 +2,6 @@
   "version_code": 19,
   "version_name": "2.1.5",
   "apk_url": "https://github.com/nzz0991999-ai/xiaomi-rear-ai-pet/releases/download/v2.1.5/MiRearPet.apk",
-  "apk_sha256": "1aa3743d0c521f9def12fe64bcd6e479fb07076d180d815aee8f4c7ced622f8d",
-  "notes": "更新检查支持多线路，下载显示实时进度。投到妙享背屏后自动开启守护，改善连接中断和背屏任务丢失后的恢复。"
+  "apk_sha256": "72ddb314253533f45915bb4f9b11317ecdc08a0708a1b6cc43665d53c9a2ce32",
+  "notes": "全新极简首页与 3 步快速开通引导，一键开启背屏桌宠并自动保持背屏常驻，新增防掉线体检与多线路实时进度更新。"
 }

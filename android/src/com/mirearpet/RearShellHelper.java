@@ -80,7 +80,8 @@ public final class RearShellHelper {
 
             if ("wake".equals(mode)) {
                 int targetDisp = args.length >= 3 ? Integer.parseInt(args[2]) : 1;
-                wakeDisplay(targetDisp);
+                if (targetDisp != 1) throw new IllegalArgumentException("invalid rear display");
+                ensureRearOn(atm, getRoots, pkg);
                 System.out.println("OK:woke:display=" + targetDisp);
                 System.exit(0);
             }
@@ -119,6 +120,18 @@ public final class RearShellHelper {
 
             int displayId = Integer.parseInt(args[2]);
             String url = args[3];
+            if (displayId != 1) throw new IllegalArgumentException("invalid rear display");
+            checkedProjection = true;
+            if (args.length > 4 && "restore".equals(args[4])) {
+                String result = refront(atm, atmClass, getRoots, pkg, url, true);
+                // Only a missing or persistently hidden task warrants a full projection.
+                if (!result.startsWith("OK:no_rear_task") && !result.startsWith("OK:refront_pending:")
+                        && !result.startsWith("FAIL:wrong_display:")) {
+                    System.out.println(result);
+                    System.exit(result.startsWith("OK:") ? 0 : 1);
+                    return;
+                }
+            }
             handleProject(atm, atmClass, getRoots, moveRoot, pkg, displayId, url);
         } catch (Throwable t) {
             Throwable cause = t.getCause() != null ? t.getCause() : t;
@@ -309,6 +322,46 @@ public final class RearShellHelper {
         return args;
     }
 
+    private static boolean checkedProjection;
+
+    private static void checkpoint(Object atm, Method roots, String pkg) throws Exception {
+        String reason = findYieldBlocker(atm, roots, pkg, 1);
+        if (reason == null && callIsActive()) reason = "call_active";
+        if (reason == null && checkedProjection) {
+            System.out.println("CHECK:projection");
+            System.out.flush();
+            if (System.in.read() != 1) reason = "cancelled";
+        }
+        if (reason != null) {
+            System.out.println("OK:yield:" + reason);
+            System.exit(0);
+        }
+    }
+
+    private static boolean rearOn() throws Exception {
+        Object info = getDisplayInfo(1);
+        return info != null && info.getClass().getField("state").getInt(info) == android.view.Display.STATE_ON;
+    }
+
+    private static void ensureRearOn(Object atm, Method roots, String pkg) throws Exception {
+        checkpoint(atm, roots, pkg);
+        if (rearOn()) return;
+        wakeDisplay(1);
+        for (int i = 0; i < 15; ++i) {
+            SystemClock.sleep(80);
+            if (rearOn()) {
+                checkpoint(atm, roots, pkg);
+                return;
+            }
+            if (i == 5) {
+                checkpoint(atm, roots, pkg);
+                runCmd("input", "-d", "1", "keyevent", "KEYCODE_WAKEUP");
+            }
+        }
+        System.out.println("FAIL:wake_display_off");
+        System.exit(1);
+    }
+
     private static String refront(Object atm, Class<?> atmClass, Method getRoots,
                                   String pkg, String url, boolean force) throws Exception {
         for (int attempt = 0; attempt <= 2; attempt++) {
@@ -316,31 +369,24 @@ public final class RearShellHelper {
             if (blocker != null) return "OK:yield:" + blocker;
             TaskInfo task = findTask(atm, getRoots, pkg, "RearPetActivity");
             if (task == null) return "OK:no_rear_task";
+            if (force) ensureRearOn(atm, getRoots, pkg);
             if (task.displayId != 1) return removeWrongDisplay(atm, atmClass, task);
-            if (force) {
-                Object display = getDisplayInfo(1);
-                if (display == null) return "FAIL:rear_display_missing";
-                if (display.getClass().getField("state").getInt(display) != android.view.Display.STATE_ON) {
-                    if (callIsActive()) return "OK:yield:call_active";
-                    if (attempt == 0) wakeDisplay(1);
-                    if (attempt < 2) SystemClock.sleep(220);
-                    continue;
-                }
-            }
             if (task.visible) {
                 return attempt == 0 ? "OK:already_on_rear" : "OK:refront_silent";
             }
             if (attempt == 2) break;
+            if (force) checkpoint(atm, getRoots, pkg);
             task = findTask(atm, getRoots, pkg, "RearPetActivity");
             if (task == null) return "OK:no_rear_task";
             if (task.displayId != 1) return removeWrongDisplay(atm, atmClass, task);
             blocker = findYieldBlocker(atm, getRoots, pkg, 1);
             if (blocker != null) return "OK:yield:" + blocker;
+            if (force) checkpoint(atm, getRoots, pkg);
             tryMoveTaskToFront(task.rootId, 1);
             trySetFocusedRootTask(atm, atmClass, task.rootId);
             SystemClock.sleep(220);
         }
-        if (!frontIsOffAndLocked()) return "OK:refront_pending:display=1";
+        if (force || !frontIsOffAndLocked()) return "OK:refront_pending:display=1";
         return startStrictRear(atm, atmClass, getRoots, pkg, url, true, false);
     }
 
@@ -461,27 +507,30 @@ public final class RearShellHelper {
                                       String pkg, int displayId, String url) throws Exception {
         String targetActivity = pkg + "/.RearPetActivity";
         dumpRoots("before", atm, getRoots, pkg);
+        checkpoint(atm, getRoots, pkg);
 
         TaskInfo existing = findTask(atm, getRoots, pkg, "RearPetActivity");
         if (existing != null) {
             if (existing.displayId == displayId && existing.visible) {
-                wakeDisplay(displayId);
+                ensureRearOn(atm, getRoots, pkg);
                 System.out.println("OK:already_on_rear:root=" + existing.rootId + ":display=" + displayId);
                 System.exit(0);
             }
             // Any stale task (invisible on rear OR stuck on Display 0) must be cleanly removed
             // before staging a fresh Display-0 -> Display-1 launch so HyperOS never leaks a frozen Surface!
             System.out.println("LOG:cleanup_stale_task root=" + existing.rootId + " d=" + existing.displayId + " vis=" + existing.visible);
-            if (existing.displayId != 0) {
-                try { moveRoot.invoke(atm, existing.rootId, 0); } catch (Throwable ignored) {}
-                try { Thread.sleep(220); } catch (InterruptedException ignored) {}
-            }
+            checkpoint(atm, getRoots, pkg);
             tryRemoveTask(atm, atmClass, existing.rootId);
             try { Thread.sleep(360); } catch (InterruptedException ignored) {}
             existing = findTask(atm, getRoots, pkg, "RearPetActivity");
+            if (existing != null) {
+                System.out.println("FAIL:withdraw_stuck");
+                System.exit(1);
+            }
         }
 
         if (existing == null) {
+            checkpoint(atm, getRoots, pkg);
             String startOut = runCmd("am", "start", "-W",
                     "--display", "0",
                     "-n", targetActivity,
@@ -495,6 +544,7 @@ public final class RearShellHelper {
                 System.exit(1);
             }
             if (existing.displayId != 0) {
+                checkpoint(atm, getRoots, pkg);
                 moveRoot.invoke(atm, existing.rootId, 0);
                 try { Thread.sleep(280); } catch (InterruptedException ignored) {}
             }
@@ -505,6 +555,7 @@ public final class RearShellHelper {
         // NEVER invoke moveRootTaskToDisplay(rootId, 1) while RearPetActivity is still visible=true on Display 0!
         // Otherwise HyperOS SurfaceFlinger skips detaching its Display-0 surface and freezes a 976x596 window
         // on the top-left of the front screen. Actively cover Display 0 AND poll until visible==false!
+        checkpoint(atm, getRoots, pkg);
         bringFrontCoverToDisplay0(atm, atmClass, getRoots, pkg, true);
         boolean hiddenOnFront = waitForTaskHiddenOnDisplay0(atm, getRoots, pkg, "RearPetActivity", 2800, true, atmClass);
         if (!hiddenOnFront) {
@@ -518,6 +569,7 @@ public final class RearShellHelper {
         try { Thread.sleep(820); } catch (InterruptedException ignored) {}
 
         // Refresh rootId right before move in case task changed
+        checkpoint(atm, getRoots, pkg);
         TaskInfo readyToMove = findTask(atm, getRoots, pkg, "RearPetActivity");
         if (readyToMove == null) {
             System.out.println("FAIL:task_vanished_before_move");
@@ -536,6 +588,7 @@ public final class RearShellHelper {
             if (afterMove == null || afterMove.displayId != displayId || !afterMove.visible) {
                 // Stay clear of a second move if the task has regained visibility on Display 0.
                 if (afterMove != null && afterMove.displayId != displayId && !afterMove.visible) {
+                    checkpoint(atm, getRoots, pkg);
                     moveRoot.invoke(atm, afterMove.rootId, displayId);
                     afterMove = confirmVisibleRearTask(atm, atmClass, getRoots, pkg, displayId);
                 }
@@ -557,7 +610,7 @@ public final class RearShellHelper {
 
     private static TaskInfo confirmVisibleRearTask(Object atm, Class<?> atmClass, Method getRoots,
                                                    String pkg, int displayId) throws Exception {
-        wakeDisplay(displayId);
+        ensureRearOn(atm, getRoots, pkg);
         long deadline = SystemClock.elapsedRealtime() + 1200L;
         int focusedRoot = -1;
         TaskInfo task;
@@ -566,6 +619,7 @@ public final class RearShellHelper {
             if (task != null && task.displayId == displayId) {
                 if (task.visible) return task;
                 if (task.rootId != focusedRoot) {
+                    checkpoint(atm, getRoots, pkg);
                     focusedRoot = task.rootId;
                     trySetFocusedRootTask(atm, atmClass, focusedRoot);
                     tryMoveTaskToFront(focusedRoot);
@@ -620,6 +674,7 @@ public final class RearShellHelper {
                 // If HyperOS throttled MainActivity re-fronting, cover Display 0 with Home Launcher to force onStop()!
                 homeFallbackSent = true;
                 System.out.println("LOG:wait_hidden fallback_home after " + elapsed + "ms");
+                checkpoint(atm, getRoots, pkg);
                 bringFrontCoverToDisplay0(atm, atmClass, getRoots, pkg, false);
             }
             if (SystemClock.uptimeMillis() >= deadline) {
@@ -822,7 +877,8 @@ public final class RearShellHelper {
                 boolean r1 = (Boolean) inject.invoke(manager, down, 2);
                 boolean r2 = (Boolean) inject.invoke(manager, up, 2);
                 System.out.println("LOG:" + label + "(" + displayId + ") via " + clsName + " ok=" + (r1 && r2));
-                return;
+                if (r1 && r2 || keyCode != KeyEvent.KEYCODE_WAKEUP) return;
+                break;
             } catch (Throwable ignored) {}
         }
         String keyName = (keyCode == KeyEvent.KEYCODE_SLEEP) ? "KEYCODE_SLEEP" : "KEYCODE_WAKEUP";

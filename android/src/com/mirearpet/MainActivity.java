@@ -62,9 +62,9 @@ public class MainActivity extends Activity
             "https://raw.githubusercontent.com/nzz0991999-ai/xiaomi-rear-ai-pet/main/android/dist/Shizuku.apk";
     private static final String SHIZUKU_DOWNLOAD_URL = "https://github.com/RikkaApps/Shizuku/releases";
 
-    private static final String PREF_AUTO_KEEP_REAR = "auto_keep_rear";
-    private static final String PREF_ECO_FACEDOWN = "eco_facedown";
-    private static final String PREF_ONBOARDING_DONE = "onboarding_done";
+    static final String PREF_AUTO_KEEP_REAR = "auto_keep_rear";
+    static final String PREF_ECO_FACEDOWN = "eco_facedown";
+    static final String PREF_ONBOARDING_DONE = "onboarding_done";
     private static final String PREF_NOTIF_EXPLAINED_START = "notif_perm_explained_start";
     private static final String PREF_NOTIF_REQUESTED_ONCE = "notif_perm_requested_once";
     private static final String PREF_MIUI_PERM_CHECKED = "miui_perm_checked";
@@ -167,9 +167,7 @@ public class MainActivity extends Activity
     private boolean urlDraftDirty = false;
     private int urlDraftEditGen = 0;
 
-    private boolean startingInFlight = false;
     private boolean stoppingInFlight = false;
-    private boolean repinningInFlight = false;
     private boolean shizukuInstallingInFlight = false;
     private String shizukuInstallStatusText = "";
 
@@ -179,7 +177,6 @@ public class MainActivity extends Activity
     private int updateCheckSequence;
     private int lastAppliedUpdateCheck;
     private boolean manualUpdateCheckInFlight;
-    private int projectionRequest;
 
     // Non-stacking, rate-limited Toast state
     private Toast activeToast;
@@ -1356,7 +1353,7 @@ public class MainActivity extends Activity
     }
 
     private void handleStartRearPetClick() {
-        if (startingInFlight || stoppingInFlight || repinningInFlight || ShizukuBridge.isProjectionInFlight()) {
+        if (stoppingInFlight || ShizukuBridge.isProjectionInFlight()) {
             return;
         }
         if (activeServerUrl.isEmpty()) {
@@ -1420,38 +1417,20 @@ public class MainActivity extends Activity
     }
 
     private void executeStartRearPet() {
-        if (startingInFlight || stoppingInFlight || repinningInFlight || ShizukuBridge.isProjectionInFlight()) {
+        if (stoppingInFlight || ShizukuBridge.isProjectionInFlight()) {
             return;
         }
         saveDisplayIdPref();
-        int request = ++projectionRequest;
-        int did = ShizukuBridge.detectRearDisplayId(this);
-        String launchUrl = currentUrl();
-        startingInFlight = true;
+        ShizukuBridge.launchOnRearDisplay(this, currentUrl(), ShizukuBridge.detectRearDisplayId(this),
+                false, RearGuardService.currentGuardGen(), null);
         refreshStatusUi();
-
-        ShizukuBridge.launchOnRearDisplay(this, launchUrl, did, (ok, detail) -> {
-            startingInFlight = false;
-            if (request != projectionRequest) {
-                refreshStatusUi();
-                return;
-            }
-            if (ok && !isFinishing() && !isDestroyed()) {
-                prefs.edit().putBoolean(PREF_ONBOARDING_DONE, true).apply();
-                if (prefs.getBoolean(PREF_AUTO_KEEP_REAR, true) && !RearGuardService.isRunning) {
-                    toggleGuard(true, false);
-                }
-            }
-            refreshStatusUi();
-            showToast(detail);
-        });
     }
 
     private void handleStopRearPetClick() {
-        if (startingInFlight || stoppingInFlight || repinningInFlight) {
+        if (stoppingInFlight) {
             return;
         }
-        projectionRequest++;
+        ShizukuBridge.cancelProjection();
         stoppingInFlight = true;
         refreshStatusUi();
 
@@ -1466,7 +1445,7 @@ public class MainActivity extends Activity
     }
 
     private void handleRepinRearPetClick() {
-        if (startingInFlight || stoppingInFlight || repinningInFlight || ShizukuBridge.isProjectionInFlight()) {
+        if (stoppingInFlight || ShizukuBridge.isProjectionInFlight()) {
             return;
         }
         if (activeServerUrl.isEmpty()) {
@@ -1487,50 +1466,9 @@ public class MainActivity extends Activity
         }
 
         saveDisplayIdPref();
-        int request = ++projectionRequest;
-        int did = ShizukuBridge.detectRearDisplayId(this);
-        String launchUrl = currentUrl();
-        repinningInFlight = true;
+        ShizukuBridge.launchOnRearDisplay(this, currentUrl(), ShizukuBridge.detectRearDisplayId(this),
+                true, RearGuardService.currentGuardGen(), null);
         refreshStatusUi();
-
-        // Fast-path: if Guard is active and rear task is already on Display 1, try instant in-place refront first
-        if (RearGuardService.isRunning && RearPetActivity.hasRearInstance()
-                && RearPetActivity.activeDisplayId == 1 && did == 1) {
-            long gen = RearGuardService.currentGuardGen();
-            ShizukuBridge.guardRepinOnRearDisplay(this, launchUrl, did, gen, true, (ok, detail) -> {
-                String out = detail == null ? "" : detail;
-                boolean instantSuccess = ok && !out.contains("OK:refront_pending:")
-                        && !out.contains("OK:no_rear_task") && !out.contains("OK:yield:");
-                if (instantSuccess && RearPetActivity.isRearReady()) {
-                    repinningInFlight = false;
-                    RearGuardService.notifyFreshProjection();
-                    refreshStatusUi();
-                    showToast("已将桌宠拉回背屏");
-                    return;
-                }
-                // Fallback to full foreground-initiated projection
-                relaunchForRepin(request, did, launchUrl);
-            });
-            return;
-        }
-
-        relaunchForRepin(request, did, launchUrl);
-    }
-
-    private void relaunchForRepin(int request, int did, String launchUrl) {
-        ShizukuBridge.launchOnRearDisplay(this, launchUrl, did, (ok, detail) -> {
-            repinningInFlight = false;
-            if (request != projectionRequest) {
-                refreshStatusUi();
-                return;
-            }
-            if (ok && prefs.getBoolean(PREF_AUTO_KEEP_REAR, true)
-                    && !RearGuardService.isRunning && !isFinishing() && !isDestroyed()) {
-                toggleGuard(true, false);
-            }
-            refreshStatusUi();
-            showToast(ok ? "已将桌宠拉回背屏，翻到背面看看吧！" : detail);
-        });
     }
 
     private void rollbackAutoKeepRear(String toastMsg) {
@@ -1660,6 +1598,7 @@ public class MainActivity extends Activity
                 return false;
             }
         } else {
+            ShizukuBridge.cancelProjection();
             svc.setAction(RearGuardService.ACTION_STOP);
             try {
                 startService(svc);
@@ -2016,7 +1955,7 @@ public class MainActivity extends Activity
             step3Title.setText("● 第 3 步 · 开启背屏桌宠");
             step3Title.setTextColor(Color.parseColor("#8CF6FF"));
             step3Body.setVisibility(View.VISIBLE);
-            boolean busy = startingInFlight || ShizukuBridge.isProjectionInFlight();
+            boolean busy = ShizukuBridge.isProjectionInFlight();
             step3StartBtn.setEnabled(!busy);
             step3StartBtn.setAlpha(busy ? 0.65f : 1f);
             step3StartBtn.setText(busy ? "正在连接背屏…" : "开启背屏桌宠");
@@ -2091,13 +2030,12 @@ public class MainActivity extends Activity
     }
 
     private void renderMainControlCard(boolean petRunning, boolean shizukuGranted) {
-        boolean busy = startingInFlight || stoppingInFlight || repinningInFlight
-                || ShizukuBridge.isProjectionInFlight();
+        boolean busy = stoppingInFlight || ShizukuBridge.isProjectionInFlight();
 
         if (!petRunning) {
             mainStatusDot.setTextColor(shizukuGranted
                     ? Color.parseColor("#34E8FF") : Color.parseColor("#FFB830"));
-            mainStatusTitle.setText(startingInFlight ? "正在连接背屏…" : "背屏桌宠未开启");
+            mainStatusTitle.setText(ShizukuBridge.isProjectionInFlight() ? "正在连接背屏…" : "背屏桌宠未开启");
             boolean autoKeep = prefs.getBoolean(PREF_AUTO_KEEP_REAR, true);
             mainStatusSub.setText(autoKeep
                     ? "点击下方开启后将自动保持背屏常驻；在背屏单指长按 2 秒可调节布局与亮度。"
@@ -2106,7 +2044,7 @@ public class MainActivity extends Activity
             mainPrimaryBtn.setBackground(roundedBg(
                     Color.parseColor("#0E4256"), Color.parseColor("#34E8FF"), 14));
             mainPrimaryBtn.setTextColor(Color.parseColor("#8CF6FF"));
-            mainPrimaryBtn.setText(startingInFlight || ShizukuBridge.isProjectionInFlight()
+            mainPrimaryBtn.setText(ShizukuBridge.isProjectionInFlight()
                     ? "正在连接背屏…" : "开启背屏桌宠");
             mainPrimaryBtn.setEnabled(!busy);
             mainPrimaryBtn.setAlpha(busy ? 0.65f : 1f);
@@ -2122,7 +2060,7 @@ public class MainActivity extends Activity
                 mainStatusDot.setTextColor(Color.parseColor("#FFB830"));
                 mainStatusTitle.setText("正在停止背屏桌宠…");
                 mainStatusSub.setText("正在关闭常驻服务并从背屏撤回画面，请稍候。");
-            } else if (repinningInFlight) {
+            } else if (ShizukuBridge.isRepinning()) {
                 mainStatusDot.setTextColor(Color.parseColor("#34E8FF"));
                 mainStatusTitle.setText("正在拉回背屏…");
                 mainStatusSub.setText("正在恢复妙享背屏画面，请稍候。");
@@ -2161,7 +2099,7 @@ public class MainActivity extends Activity
                     emphasizeRepin ? Color.parseColor("#34E8FF") : Color.parseColor("#2E5C7E"),
                     12));
             mainRepinBtn.setVisibility(View.VISIBLE);
-            mainRepinBtn.setText(repinningInFlight ? "正在拉回背屏…" : "立即拉回背屏");
+            mainRepinBtn.setText(ShizukuBridge.isRepinning() ? "正在拉回背屏…" : "立即拉回背屏");
             mainRepinBtn.setEnabled(!busy);
             mainRepinBtn.setAlpha(busy ? 0.65f : 1f);
         }
@@ -2513,7 +2451,10 @@ public class MainActivity extends Activity
     // =========================================================================
 
     private void installOrDownloadShizuku() {
-        if (shizukuInstallingInFlight || AppUpdater.isInstalling(SHIZUKU_PKG)) return;
+        if (shizukuInstallingInFlight || AppUpdater.isInstalling(SHIZUKU_PKG)) {
+            showToast("已有安装请求，请先处理系统安装提示。");
+            return;
+        }
         if (!activeServerUrl.isEmpty() && pcVerifiedConnected) {
             String base = activeServerUrl;
             while (base.endsWith("/")) base = base.substring(0, base.length() - 1);
@@ -2529,7 +2470,8 @@ public class MainActivity extends Activity
         shizukuInstallStatusText = "正在准备安装 Shizuku…";
         refreshStatusUi();
 
-        AppUpdater.installExternalApkAsync(this, apkUrl, SHIZUKU_PKG, new AppUpdater.InstallCallback() {
+        AppUpdater.installExternalApkAsync(this, apkUrl, SHIZUKU_PKG,
+                allowMirrorFallback ? SHIZUKU_MIRROR_APK_URL : null, new AppUpdater.InstallCallback() {
             @Override
             public void onProgress(String statusText) {
                 shizukuInstallStatusText = statusText;
@@ -2538,21 +2480,10 @@ public class MainActivity extends Activity
 
             @Override
             public void onDone(boolean ok, String detail) {
-                if (!ok && allowMirrorFallback && !isFinishing() && !isDestroyed()) {
-                    DiagLog.log("Install", "局域网获取 Shizuku 未成功，自动切换在线镜像: " + detail);
-                    shizukuInstallingInFlight = false;
-                    startShizukuApkInstall(SHIZUKU_MIRROR_APK_URL, false);
-                    return;
-                }
                 shizukuInstallingInFlight = false;
                 shizukuInstallStatusText = "";
                 refreshStatusUi();
                 showToast(detail);
-                if (!ok && detail != null && (detail.contains("HTTP 404")
-                        || detail.contains("Shizuku 签名校验失败")
-                        || detail.contains("超时"))) {
-                    openShizukuDownloadPage();
-                }
             }
         });
     }

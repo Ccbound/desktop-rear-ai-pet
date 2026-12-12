@@ -448,6 +448,23 @@ public final class ShizukuBridge {
     }
 
     private static ShellResult runShellSync(String[] cmd, long timeoutMs, BooleanSupplier allowed) {
+        return runShellSync(cmd, timeoutMs, allowed, false);
+    }
+
+    // Synchronous authorization at mutation boundaries complements cancellation polling during long waits.
+    private static String drainChecked(InputStream stream, OutputStream replies, BooleanSupplier allowed) throws Exception {
+        BufferedReader reader = new BufferedReader(new InputStreamReader(stream, StandardCharsets.UTF_8));
+        StringBuilder output = new StringBuilder();
+        for (String line; (line = reader.readLine()) != null;) {
+            if ("CHECK:projection".equals(line)) {
+                replies.write(allowed.getAsBoolean() ? 1 : 0);
+                replies.flush();
+            } else if (output.length() < 128 * 1024) output.append(line).append('\n');
+        }
+        return output.toString();
+    }
+
+    private static ShellResult runShellSync(String[] cmd, long timeoutMs, BooleanSupplier allowed, boolean checked) {
         BinderConnection c = connection;
         if (c == null || !c.binder.isBinderAlive()) {
             return new ShellResult(false, -1, "Shizuku 未连接");
@@ -462,7 +479,10 @@ public final class ShizukuBridge {
             ParcelFileDescriptor inputFd = proc.getInputStream();
             InputStream stdout = pipes.registerStream(inputFd != null
                     ? new ParcelFileDescriptor.AutoCloseInputStream(inputFd) : null);
-            Future<String> output = SHELL_IO.submit(() -> drainBounded(stdout));
+            OutputStream replies = checked ? pipes.registerStream(
+                    new ParcelFileDescriptor.AutoCloseOutputStream(proc.getOutputStream())) : null;
+            Future<String> output = SHELL_IO.submit(() -> checked
+                    ? drainChecked(stdout, replies, allowed) : drainBounded(stdout));
             ParcelFileDescriptor errorFd = proc.getErrorStream();
             InputStream stderr = pipes.registerStream(errorFd != null
                     ? new ParcelFileDescriptor.AutoCloseInputStream(errorFd) : null);
@@ -610,75 +630,101 @@ public final class ShizukuBridge {
         void onComplete(boolean ok, String detail);
     }
 
-    /**
-     * Launches RearPetActivity onto Xiaomi's rear display (displayId) via Shizuku.
-     */
-    public static void launchOnRearDisplay(Context ctx, String url, int displayId, LaunchCallback cb) {
-        synchronized (ShizukuBridge.class) {
-            if (projectionInFlight) {
-                postCallback(cb, false, "正在连接背屏，请稍候…");
-                return;
-            }
-            projectionInFlight = true;
+    private static volatile long projectionRequest;
+    private static volatile boolean repinning;
+
+    static boolean isRepinning() { return projectionInFlight && repinning; }
+    static void cancelProjection() { ++projectionRequest; }
+
+    // All request transitions and final callbacks run on MAIN. The worker retains only the app context.
+    static void launchOnRearDisplay(Context ctx, String url, int displayId, boolean restore,
+                                    long generation, LaunchCallback cb) {
+        Context app = ctx.getApplicationContext();
+        if (projectionInFlight) {
+            postCallback(cb, false, "正在连接背屏，请稍候…");
+            return;
         }
-        final Context app = ctx.getApplicationContext();
-        EXEC.execute(() -> {
+        long request = ++projectionRequest;
+        repinning = restore;
+        projectionInFlight = true;
+        notifyListeners();
+        BooleanSupplier allowed = () -> request == projectionRequest && (generation < 0
+                ? RearGuardService.currentGuardGen() < 0 : RearGuardService.canGuardRun(generation, true));
+        Runnable work = () -> {
+            String failure = "背屏连接异常，请稍后重试";
             try {
-                if (!isBinderAlive()) {
-                    requestBinderFromManager(app);
-                }
-                if (isBinderAlive() && isPermissionGranted()) {
-                    String apkPath = app.getApplicationInfo().sourceDir;
-                    if (RearPetActivity.hasRearInstance()) {
-                        DiagLog.log("Bridge", "检测到已有背屏实例，自动先安全撤回再重新投射");
-                        String[] wdCmd = new String[]{
-                                "sh", "-c",
-                                "CLASSPATH=\"$1\" exec /system/bin/app_process /system/bin com.mirearpet.RearShellHelper withdraw \"$2\"",
-                                "_",
-                                apkPath,
-                                app.getPackageName()
-                        };
-                        ShellResult wdRes = runShellSync(wdCmd, 10000L);
-                        DiagLog.log("Helper", "auto-withdraw exit=" + wdRes.exitCode + "\n" + wdRes.output);
-                        RearPetActivity.finishRearInstanceIfRunning();
-                        try { Thread.sleep(550); } catch (InterruptedException ignored) {}
-                    }
-                    // Capture Xiaomi's native SubScreenLauncher upright rotation right before projecting!
-                    captureOfficialRearRotation(app, displayId);
-
-                    String[] helperCmd = new String[]{
-                            "sh", "-c",
-                            "CLASSPATH=\"$1\" exec /system/bin/app_process /system/bin com.mirearpet.RearShellHelper project \"$2\" \"$3\" \"$4\"",
-                            "_",
-                            apkPath,
-                            app.getPackageName(),
-                            String.valueOf(displayId),
-                            url
-                    };
-                    DiagLog.log("Bridge", "launchOnRearDisplay start displayId=" + displayId + " url=" + url);
-                    long previousReadySeq = RearPetActivity.getRearReadySeq();
-                    ShellResult helperRes = runShellSync(helperCmd, 20000L);
-                    DiagLog.log("Helper", "exit=" + helperRes.exitCode + "\n" + helperRes.output);
-                    if (helperRes.ok && helperRes.output.contains("OK:")) {
-                        if (!awaitRearReady(displayId, previousReadySeq)) {
-                            RearPetActivity.finishRearInstanceIfRunning();
-                            postCallback(cb, false, "背屏画面暂未就绪，请再点一次开启，并确认系统已启用妙享背屏");
-                            return;
-                        }
-                        RearGuardService.notifyFreshProjection();
-                        postCallback(cb, true, "背屏桌宠已开启，把手机翻到背面看看吧！");
-                        return;
-                    }
-                    String diag = helperRes.output == null ? "" : helperRes.output.trim();
-                    postCallback(cb, false, friendlyLaunchFailureMessage(diag));
-                    return;
-                }
-
-                postCallback(cb, false, "请先完成 Shizuku 启动与授权，再点击「开启背屏桌宠」");
+                failure = project(app, url, displayId, restore, allowed);
+            } catch (Exception e) {
+                DiagLog.log("Bridge", "projection: " + e);
             } finally {
-                projectionInFlight = false;
+                String result = failure;
+                MAIN.post(() -> finishProjection(app, url, displayId, allowed, result, cb));
             }
-        });
+        };
+        try {
+            EXEC.execute(work);
+        } catch (RuntimeException e) {
+            finishProjection(app, url, displayId, allowed, "未能提交背屏请求", cb);
+        }
+    }
+
+    private static final String CANCELLED = "背屏请求已取消，请确认相机、通话及常驻状态";
+
+    private static void finishProjection(Context app, String url, int displayId, BooleanSupplier allowed,
+                                         String failure, LaunchCallback cb) {
+        projectionInFlight = false;
+        boolean ok = false;
+        String detail = "背屏连接异常，请稍后重试";
+        try {
+            if (!allowed.getAsBoolean()) detail = CANCELLED;
+            else if (failure != null) detail = failure;
+            else {
+                ok = true;
+                detail = repinning ? "已将桌宠拉回背屏" : "背屏桌宠已开启，把手机翻到背面看看吧！";
+                RearGuardService.notifyFreshProjection();
+                android.content.SharedPreferences prefs = app.getSharedPreferences(RearPetActivity.PREFS_NAME, Context.MODE_PRIVATE);
+                prefs.edit().putBoolean(MainActivity.PREF_ONBOARDING_DONE, true).apply();
+                if (prefs.getBoolean(MainActivity.PREF_AUTO_KEEP_REAR, true) && !RearGuardService.isRunning) {
+                    Intent start = new Intent(app, RearGuardService.class).setAction(RearGuardService.ACTION_START)
+                            .putExtra("url", url).putExtra("display_id", displayId)
+                            .putExtra(MainActivity.PREF_ECO_FACEDOWN, prefs.getBoolean(MainActivity.PREF_ECO_FACEDOWN, true));
+                    detail = "背屏已开启，系统暂未允许自动常驻";
+                    if (app.startForegroundService(start) != null) detail = "背屏已开启，正在启动自动常驻";
+                }
+            }
+        } catch (RuntimeException e) {
+            DiagLog.log("Bridge", "finish projection: " + e);
+        } finally {
+            notifyListeners();
+            if (cb != null) cb.onComplete(ok, detail);
+            android.widget.Toast.makeText(app, detail, android.widget.Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    private static String project(Context app, String url, int displayId, boolean restore, BooleanSupplier allowed) {
+        if (!allowed.getAsBoolean()) return CANCELLED;
+        if (!isBinderAlive()) requestBinderFromManager(app);
+        if (!isBinderAlive() || !isPermissionGranted()) return "请先完成 Shizuku 启动与授权";
+        captureOfficialRearRotation(app, displayId);
+        String[] cmd = {"sh", "-c",
+                "CLASSPATH=\"$1\" exec /system/bin/app_process /system/bin com.mirearpet.RearShellHelper project \"$2\" \"$3\" \"$4\" \"$5\"",
+                "_", app.getApplicationInfo().sourceDir, app.getPackageName(), String.valueOf(displayId), url,
+                restore ? "restore" : "start"};
+        long previous = RearPetActivity.getRearReadySeq();
+        ShellResult result = runShellSync(cmd, 25000L, allowed, true);
+        if (RearPetActivity.hasRearInstance() && RearPetActivity.activeDisplayId == 0
+                && (!result.ok || result.output.contains("OK:yield:"))) {
+            RearPetActivity.finishRearInstanceIfRunning();
+        }
+        String out = result.output == null ? "" : result.output;
+        DiagLog.log("Helper", "projection exit=" + result.exitCode + " " + out);
+        if (!allowed.getAsBoolean() || out.contains("OK:yield:")) return CANCELLED;
+        if (out.contains("FAIL:wake")) return "背屏未亮起，请确认系统已启用妙享背屏";
+        if (!result.ok || !out.contains("OK:")) return friendlyLaunchFailureMessage(out);
+        if (!awaitRearReady(app, displayId, out.contains("OK:moved:") ? previous : -1L, allowed)) {
+            return "背屏画面暂未就绪，请确认系统已启用妙享背屏";
+        }
+        return null;
     }
 
     private static String friendlyLaunchFailureMessage(String diag) {
@@ -704,10 +750,12 @@ public final class ShizukuBridge {
         return "未能开启背屏桌宠，请重试一次（若多次失败可在底部高级设置复制诊断信息）";
     }
 
-    private static boolean awaitRearReady(int displayId, long previousReadySeq) {
+    private static boolean awaitRearReady(Context app, int displayId, long previousReadySeq, BooleanSupplier allowed) {
         long deadline = SystemClock.elapsedRealtime() + 1000L;
         do {
-            if (RearPetActivity.getRearReadySeq() > previousReadySeq && RearPetActivity.hasRearInstance()
+            if (!allowed.getAsBoolean()) return false;
+            if (getDisplayState(app, displayId) == Display.STATE_ON
+                    && RearPetActivity.getRearReadySeq() > previousReadySeq && RearPetActivity.hasRearInstance()
                     && RearPetActivity.activeDisplayId == displayId && RearPetActivity.isRearReady()) return true;
             SystemClock.sleep(50L);
         } while (SystemClock.elapsedRealtime() < deadline);

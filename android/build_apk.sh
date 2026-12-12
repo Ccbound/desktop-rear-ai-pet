@@ -18,6 +18,11 @@ DEX_DIR="$BUILD_DIR/dex"
 DIST_DIR="$SCRIPT_DIR/dist"
 KEYSTORE="$SCRIPT_DIR/mirearpet.jks"
 
+if [[ ! -f "$KEYSTORE" && "${ALLOW_CREATE_KEYSTORE:-0}" != 1 ]]; then
+  echo "缺少 $KEYSTORE，请恢复原签名密钥以支持覆盖升级。仅首次创建独立签名时设置 ALLOW_CREATE_KEYSTORE=1。" >&2
+  exit 1
+fi
+
 rm -rf "$BUILD_DIR"
 mkdir -p "$GEN_DIR" "$OBJ_DIR" "$DEX_DIR" "$DIST_DIR"
 
@@ -71,7 +76,7 @@ echo "[5/6] Packaging classes.dex & aligning APK..."
 "$BUILD_TOOLS/zipalign" -f -p 4 "$BUILD_DIR/unsigned.apk" "$BUILD_DIR/aligned.apk"
 
 echo "[6/6] Signing APK (v1 + v2 + v3)..."
-if [[ ! -f "$KEYSTORE" ]]; then
+if [[ ! -f "$KEYSTORE" && "${ALLOW_CREATE_KEYSTORE:-0}" == 1 ]]; then
   keytool -genkeypair -v \
     -keystore "$KEYSTORE" \
     -storepass mirearpet2026 \

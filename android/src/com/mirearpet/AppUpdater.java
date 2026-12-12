@@ -44,6 +44,7 @@ public final class AppUpdater {
     private static final int MIN_DOWNLOAD_BYTES = 16 * 1024;
     private static final int MAX_METADATA_BYTES = 64 * 1024;
     private static final long INSTALL_TIMEOUT_MS = 60000L;
+    private static final long INSTALL_LIMIT_MS = 300000L;
     private static final String SHIZUKU_PACKAGE = "moe.shizuku.privileged.api";
     private static final String SHIZUKU_CERT_SHA256 =
             "268b5590e868fb08bae7e0ac413564cd1ff88f5ccff74af9dbd0dc918e30db30";
@@ -100,6 +101,8 @@ public final class AppUpdater {
         final String target;
         final InstallCallback callback;
         volatile long committedAt;
+        long archiveVersion;
+        UpdateInfo verifiedUpdate;
         volatile int sessionId = -1;
         volatile boolean waitingPermission;
         volatile boolean permissionPaused;
@@ -374,43 +377,30 @@ public final class AppUpdater {
     }
 
     public static void onActivityResumed(Activity activity) {
-        PackageInstaller installer = activity.getPackageManager().getPackageInstaller();
-        java.util.List<PackageInstaller.SessionInfo> sessions = installer.getMySessions();
         for (Installation install : INSTALLING_PACKAGES.values()) {
             if (install.waitingPermission && install.permissionPaused) {
                 install.waitingPermission = false;
                 if (activity.getPackageManager().canRequestPackageInstalls()) {
-                    rescheduleTimeout(install, installer, INSTALL_TIMEOUT_MS);
                     INSTALL.execute(install.resume);
                 } else {
                     install.finish(false, "请开启「允许来自此来源的应用」，然后再点一次安装。");
                 }
             } else if (install.committedAt != 0) {
-                boolean hasSession = false;
-                for (PackageInstaller.SessionInfo session : sessions) {
-                    // A committed session waiting for confirmation can be closed by the writer and report isActive=false.
-                    if (session.getSessionId() == install.sessionId && install.target.equals(session.getAppPackageName())) {
-                        hasSession = true;
-                        break;
-                    }
-                }
-                if (!hasSession) {
-                    install.finish(false, "系统安装已结束或未完成，可以重新点击安装。");
-                }
+                reconcileSession(activity.getApplicationContext(), install, false);
             }
         }
     }
 
     public static void downloadAndInstallAsync(Activity activity, UpdateInfo info, InstallCallback cb) {
-        installApkFromUrlAsync(activity, info.apkUrl, activity.getPackageName(), info, cb);
+        installApkFromUrlAsync(activity, info.apkUrl, activity.getPackageName(), info, null, cb);
     }
 
-    public static void installExternalApkAsync(Activity activity, String apkUrl, String targetPackage, InstallCallback cb) {
-        installApkFromUrlAsync(activity, apkUrl, targetPackage, null, cb);
+    public static void installExternalApkAsync(Activity activity, String apkUrl, String targetPackage, String mirror, InstallCallback cb) {
+        installApkFromUrlAsync(activity, apkUrl, targetPackage, null, mirror, cb);
     }
 
     private static void installApkFromUrlAsync(Activity activity, String url, String target, UpdateInfo expected,
-                                               InstallCallback cb) {
+                                               String mirror, InstallCallback cb) {
         Installation install = new Installation(target, cb);
         if (INSTALLING_PACKAGES.putIfAbsent(target, install) != null) {
             cb.onDone(false, "已有安装请求，请先处理系统安装提示。");
@@ -421,15 +411,27 @@ public final class AppUpdater {
         INSTALL.execute(() -> {
             try {
                 if (!install.current()) return;
-                File apk = getCachedOrDownload(app, url, expected, install);
-                install.resume = () -> commitInstall(app, apk, install);
+                File apk = acquireApk(app, url, expected, mirror, install);
+                install.resume = () -> {
+                    if (!install.current()) return;
+                    try {
+                        // Settings may have been open for minutes; check the cache and permission again.
+                        if (!app.getPackageManager().canRequestPackageInstalls()) {
+                            MAIN.post(() -> install.finish(false, "请允许安装未知来源应用后重试。"));
+                            return;
+                        }
+                        install.archiveVersion = verifyApk(app, apk, target, install.verifiedUpdate);
+                        commitInstall(app, apk, install);
+                    } catch (Exception e) {
+                        MAIN.post(() -> install.finish(false, requestError(e)));
+                    }
+                };
                 MAIN.post(() -> {
                     if (!install.current()) return;
                     if (activity.isDestroyed() || activity.isFinishing()) {
                         install.finish(false, "安装包已下载，请回到应用再点一次安装。");
                     } else if (!activity.getPackageManager().canRequestPackageInstalls()) {
                         install.waitingPermission = true;
-                        rescheduleTimeout(install, app.getPackageManager().getPackageInstaller(), INSTALL_TIMEOUT_MS);
                         install.callback.onProgress("请在系统设置中允许安装，返回后继续…");
                         try {
                             activity.startActivity(new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
@@ -438,7 +440,6 @@ public final class AppUpdater {
                             install.finish(false, "请在系统设置中允许本应用安装未知来源应用，返回后重试。");
                         }
                     } else {
-                        rescheduleTimeout(install, app.getPackageManager().getPackageInstaller(), INSTALL_TIMEOUT_MS);
                         INSTALL.execute(install.resume);
                     }
                 });
@@ -449,27 +450,79 @@ public final class AppUpdater {
         });
     }
 
-    private static void rescheduleTimeout(Installation install, PackageInstaller installer, long delay) {
-        synchronized (install) {
-            if (!install.current()) return;
-            if (install.timeout != null) MAIN.removeCallbacks(install.timeout);
-            install.timeout = new Runnable() {
-                @Override public void run() {
-                    synchronized (install) {
-                        if (!install.current() || install.timeout != this) return;
-                        int id = install.sessionId;
-                        // A confirmation dialog or verification can still own an active session.
-                        PackageInstaller.SessionInfo info = id < 0 ? null : installer.getSessionInfo(id);
-                        if (info != null && info.isActive()) {
-                            rescheduleTimeout(install, installer, INSTALL_TIMEOUT_MS);
-                            return;
-                        }
-                        if (info != null) abandon(installer, id);
-                        install.finish(false, "安装等待超时，请回到应用重新点击安装。");
-                    }
+    // Only committed sessions have a deadline. A closed writer can leave an inactive confirmation UI.
+    private static void scheduleSessionCheck(Context app, Installation install, long delay) {
+        if (install.timeout != null) MAIN.removeCallbacks(install.timeout);
+        install.timeout = () -> reconcileSession(app, install, true);
+        MAIN.postDelayed(install.timeout, delay);
+    }
+
+    private static void reconcileSession(Context app, Installation install, boolean timeout) {
+        if (!install.current() || install.committedAt == 0) return;
+        PackageManager pm = app.getPackageManager();
+        PackageInstaller installer = pm.getPackageInstaller();
+        boolean present = false;
+        boolean known = false;
+        try {
+            for (PackageInstaller.SessionInfo session : installer.getMySessions()) {
+                if (session.getSessionId() == install.sessionId) {
+                    present = true;
+                    break;
                 }
-            };
-            MAIN.postDelayed(install.timeout, delay);
+            }
+            known = true;
+        } catch (RuntimeException e) {
+            DiagLog.log("Install", "无法读取系统安装会话 " + e);
+        }
+        try {
+            if (pm.getPackageInfo(install.target, 0).getLongVersionCode() >= install.archiveVersion) {
+                install.finish(true, installStatusMessage(PackageInstaller.STATUS_SUCCESS));
+                return;
+            }
+        } catch (PackageManager.NameNotFoundException ignored) {
+        } catch (RuntimeException e) {
+            DiagLog.log("Install", "无法确认安装版本 " + e);
+        }
+        long remaining = INSTALL_LIMIT_MS - (SystemClock.elapsedRealtime() - install.committedAt);
+        if (remaining <= 0) {
+            if (present) abandon(installer, install.sessionId);
+            install.finish(false, "安装等待超时，请回到应用重新点击安装。");
+        } else if (timeout && known && !present) {
+            install.finish(false, "系统安装已结束或未完成，可以重新点击安装。");
+        } else if (timeout) {
+            scheduleSessionCheck(app, install, Math.min(INSTALL_TIMEOUT_MS, remaining));
+        } else if (known && !present) {
+            // Allow the final broadcast to win the race with Activity.onResume().
+            scheduleSessionCheck(app, install, Math.min(1500L, remaining));
+        }
+    }
+
+    private static final class TransferFailure extends Exception {
+        TransferFailure(Exception cause) { super(cause); }
+    }
+
+    private static File acquireApk(Context app, String url, UpdateInfo expected, String mirror,
+                                   Installation install) throws Exception {
+        install.verifiedUpdate = expected;
+        try {
+            return getCachedOrDownload(app, url, expected, install);
+        } catch (TransferFailure failure) {
+            if (!install.current()) throw failure;
+            if (expected != null && "lan".equals(expected.source)) {
+                install.progress("局域网下载中断，正在核对在线版本…");
+                UpdateInfo online = checkUpdate(app, "", expected.localVersionCode, expected.localVersionName);
+                if (!online.hasUpdate || online.remoteSha256.isEmpty()
+                        || online.remoteVersionCode < expected.remoteVersionCode
+                        || compareSemver(online.remoteVersionName, expected.remoteVersionName) < 0) {
+                    throw new ValidationException("局域网下载失败，在线镜像暂未提供可用版本。");
+                }
+                install.verifiedUpdate = online;
+                mirror = online.apkUrl;
+            }
+            if (mirror == null) throw (Exception) failure.getCause();
+            install.progress("正在从在线镜像重新下载…");
+            synchronized (install) { install.reportedBytes = 0; install.progressAt = 0; }
+            return getCachedOrDownload(app, mirror, install.verifiedUpdate, install);
         }
     }
 
@@ -489,9 +542,16 @@ public final class AppUpdater {
         }
         UpdateTransport.Reader<File> reader = (req, in, length) -> downloadApk(app, req, in, length, install, expected);
         String version = getLocalVersionName(app);
-        File temp = UpdateTransport.isGitHubUrl(new URL(url))
-                ? UpdateTransport.race(state, url, null, false, version, reader, File::delete)
-                : UpdateTransport.fetch(url, false, version, reader, File::delete);
+        File temp;
+        if (UpdateTransport.isGitHubUrl(new URL(url))) {
+            temp = UpdateTransport.race(state, url, null, false, version, reader, File::delete);
+        } else {
+            try {
+                temp = UpdateTransport.fetch(url, false, version, reader, File::delete);
+            } catch (IOException e) {
+                throw new TransferFailure(e);
+            }
+        }
         try {
             if (!temp.renameTo(cached)) throw new ValidationException("无法保存安装包，请释放手机存储空间后重试。");
             state.edit().putString(key, metadata).apply();
@@ -511,7 +571,12 @@ public final class AppUpdater {
             install.reportedBytes = 0;
             install.progressAt = 0;
         }
-        File temp = File.createTempFile("ota_download_", ".apk", app.getCacheDir());
+        File temp;
+        try {
+            temp = File.createTempFile("ota_download_", ".apk", app.getCacheDir());
+        } catch (IOException e) {
+            throw new IllegalStateException("无法创建安装缓存，请检查存储空间", e);
+        }
         boolean valid = false;
         try {
             int total = 0;
@@ -528,7 +593,8 @@ public final class AppUpdater {
                     }
                     total += count;
                     if (total > MAX_DOWNLOAD_BYTES) throw new ValidationException("下载的安装包超过 32 MB，请重新检查更新。");
-                    out.write(buffer, 0, count);
+                    try { out.write(buffer, 0, count); }
+                    catch (IOException e) { throw new IllegalStateException("安装缓存写入失败", e); }
                     install.bytes(total, length);
                 }
             }
@@ -542,7 +608,7 @@ public final class AppUpdater {
         }
     }
 
-    private static void verifyApk(Context app, File apk, String target, UpdateInfo expected) throws Exception {
+    private static long verifyApk(Context app, File apk, String target, UpdateInfo expected) throws Exception {
         if (!isAllowedApkSize(apk.length())) {
             throw new ValidationException("安装包大小异常，请重新下载。");
         }
@@ -572,7 +638,7 @@ public final class AppUpdater {
         if (SHIZUKU_PACKAGE.equals(target)) {
             if (archiveSignatures != null) {
                 for (Signature certificate : archiveSignatures) {
-                    if (certificate != null && SHIZUKU_CERT_SHA256.equals(hex(digest.digest(certificate.toByteArray())))) return;
+                    if (certificate != null && SHIZUKU_CERT_SHA256.equals(hex(digest.digest(certificate.toByteArray())))) return archive.getLongVersionCode();
                 }
             }
             throw new ValidationException("Shizuku 签名校验失败，请从 Shizuku 官方发布页下载。");
@@ -588,6 +654,7 @@ public final class AppUpdater {
                 || (!expected.remoteVersionName.isEmpty() && !expected.remoteVersionName.equals(archive.versionName))) {
             throw new ValidationException("安装包版本与更新信息不符，请重新检查更新。");
         }
+        return version;
     }
 
     static boolean isAllowedApkSize(long bytes) {
@@ -623,7 +690,9 @@ public final class AppUpdater {
                     install.sessionId = sessionId;
                     INSTALL_SESSIONS.put(sessionId, install);
                     install.committedAt = SystemClock.elapsedRealtime();
-                    rescheduleTimeout(install, installer, INSTALL_TIMEOUT_MS);
+                    MAIN.post(() -> {
+                        if (install.current()) scheduleSessionCheck(app, install, INSTALL_TIMEOUT_MS);
+                    });
                 }
                 session.commit(pi.getIntentSender());
                 committed = true;

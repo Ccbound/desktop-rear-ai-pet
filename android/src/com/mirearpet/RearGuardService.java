@@ -92,6 +92,7 @@ public class RearGuardService extends Service implements ShizukuBridge.Listener 
     private CameraManager cameraManager;
     private static final AtomicLong GUARD_GENERATION = new AtomicLong();
     private volatile long guardGen = GUARD_GENERATION.incrementAndGet();
+    private long notificationEpoch;
     private final Object quickRefrontToken = new Object();
     private final Set<String> activeCameraIds = ConcurrentHashMap.newKeySet();
     private volatile boolean cameraGuardPaused = false;
@@ -466,6 +467,7 @@ public class RearGuardService extends Service implements ShizukuBridge.Listener 
     public int onStartCommand(Intent intent, int flags, int startId) {
         String action = intent != null ? intent.getAction() : ACTION_START;
         if (ACTION_STOP.equals(action)) {
+            ShizukuBridge.cancelProjection();
             if (intent != null && intent.getBooleanExtra(EXTRA_DISABLE_AUTO_PREF, false)) {
                 getSharedPreferences(RearPetActivity.PREFS_NAME, MODE_PRIVATE)
                         .edit()
@@ -482,6 +484,17 @@ public class RearGuardService extends Service implements ShizukuBridge.Listener 
             stopSelf();
             notifyStateListeners();
             return START_NOT_STICKY;
+        }
+
+        // Never restart a stopped guard from a stale notification action.
+        if (ACTION_REPIN_NOW.equals(action)) {
+            if (!isRunning || intent.getLongExtra("epoch", -1) != notificationEpoch) {
+                android.widget.Toast.makeText(this, "常驻状态已变更，本次恢复已取消", android.widget.Toast.LENGTH_SHORT).show();
+                if (!isRunning) stopSelf(startId);
+                return isRunning ? START_STICKY : START_NOT_STICKY;
+            }
+            maybeRepin(true);
+            return START_STICKY;
         }
 
         int previousDisplayId = guardDisplayId;
@@ -503,6 +516,7 @@ public class RearGuardService extends Service implements ShizukuBridge.Listener 
         }
 
         boolean wasRunning = isRunning;
+        if (!wasRunning) notificationEpoch = SystemClock.elapsedRealtimeNanos();
         isRunning = true;
         startForeground(NOTIF_ID, buildNotification());
         notifyStateListeners();
@@ -515,12 +529,7 @@ public class RearGuardService extends Service implements ShizukuBridge.Listener 
             handler.removeCallbacks(watchdog);
             handler.postDelayed(watchdog, 45000L);
         }
-        if (ACTION_REPIN_NOW.equals(action)) {
-            handleEcoSleepStateChanged(false);
-            maybeRepin(true);
-        } else {
-            scheduleCheck(180);
-        }
+        scheduleCheck(180);
         return START_STICKY;
     }
 
@@ -540,24 +549,27 @@ public class RearGuardService extends Service implements ShizukuBridge.Listener 
     }
 
     private void maybeRepin(boolean force) {
-        if (!isRunning || !ensureShizuku()) return;
         long expectedGen = guardGen;
-        if (!canGuardRun(expectedGen, force) || repinInFlight || ShizukuBridge.isProjectionInFlight()) return;
+        if (!isRunning || !ensureShizuku() || !canGuardRun(expectedGen, force)
+                || repinInFlight || ShizukuBridge.isProjectionInFlight()) {
+            if (force) android.widget.Toast.makeText(this, "请确认 Shizuku 与常驻状态", android.widget.Toast.LENGTH_SHORT).show();
+            return;
+        }
         if (guardDisplayId != 1 || ShizukuBridge.getDisplayState(this, 1) == Display.STATE_UNKNOWN) {
             markPaused();
             return;
         }
 
         boolean hasTask = RearPetActivity.hasRearInstance();
-        if (force && (!hasTask || unsafeLanding || rearPaused)) {
+        if (force) {
             projectFromNotification(expectedGen);
             return;
         }
-        if (!force && !ShizukuBridge.isDisplayAwake(this, 1)) {
+        if (!ShizukuBridge.isDisplayAwake(this, 1)) {
             if (!hasTask) markPaused();
             return;
         }
-        if (!force && hasTask && RearPetActivity.isRearReady() && RearPetActivity.isVisible && RearPetActivity.activeDisplayId == 1
+        if (hasTask && RearPetActivity.isRearReady() && RearPetActivity.isVisible && RearPetActivity.activeDisplayId == 1
                 && ShizukuBridge.isDisplayAwake(this, 1)) {
             if (rearPaused || refrontAttempts != 0 || directAttempts != 0 || rebuildAttempted) {
                 resetRecovery();
@@ -565,32 +577,30 @@ public class RearGuardService extends Service implements ShizukuBridge.Listener 
             }
             return;
         }
-        if (!hasTask || (!force && rearPaused)) {
+        if (!hasTask || rearPaused) {
             recover();
             return;
         }
 
         long now = SystemClock.elapsedRealtime();
         long retryDelay = refrontAttempts == 0 ? 3500L : 8000L;
-        if (!force && now - lastRepinAt < retryDelay) {
+        if (now - lastRepinAt < retryDelay) {
             scheduleCheck(retryDelay - (now - lastRepinAt));
             return;
         }
         lastRepinAt = now;
         repinInFlight = true;
-        ShizukuBridge.guardRepinOnRearDisplay(this, guardUrl, guardDisplayId, expectedGen, force, (ok, detail) -> {
+        ShizukuBridge.guardRepinOnRearDisplay(this, guardUrl, guardDisplayId, expectedGen, false, (ok, detail) -> {
             repinInFlight = false;
-            if (!canGuardRun(expectedGen, force)) return;
+            if (!canGuardRun(expectedGen, false)) return;
             boolean pending = detail.contains("OK:refront_pending:");
-            if (force && (!ok || pending || detail.contains("OK:no_rear_task"))) {
-                projectFromNotification(expectedGen);
-            } else if (detail.contains("FAIL:wrong_display:")) {
+            if (detail.contains("FAIL:wrong_display:")) {
                 notifyUnsafeLanding();
             } else if (detail.contains("OK:no_rear_task")) {
                 recover();
             } else if (!ok || pending || detail.contains("front_not_off_locked")
                     || (!detail.contains("OK:yield:") && !RearPetActivity.isRearReady())) {
-                if (force || ++refrontAttempts >= 2) {
+                if (++refrontAttempts >= 2) {
                     markPaused();
                     nextRecoveryAt = SystemClock.elapsedRealtime() + RECOVERY_MS;
                     scheduleCheck(RECOVERY_MS);
@@ -612,9 +622,9 @@ public class RearGuardService extends Service implements ShizukuBridge.Listener 
 
     private void projectFromNotification(long expectedGen) {
         repinInFlight = true;
-        ShizukuBridge.launchOnRearDisplay(this, guardUrl, guardDisplayId, (ok, detail) -> {
+        ShizukuBridge.launchOnRearDisplay(this, guardUrl, guardDisplayId, true, expectedGen, (ok, detail) -> {
             repinInFlight = false;
-            if (!isRunning || activeInstance != this || guardGen != expectedGen) return;
+            if (!canGuardRun(expectedGen, true)) return;
             if (ok) resetRecovery();
             else rearPaused = true;
             updateNotification();
@@ -675,7 +685,8 @@ public class RearGuardService extends Service implements ShizukuBridge.Listener 
         PendingIntent openApp = PendingIntent.getActivity(
                 this, 1, new Intent(this, MainActivity.class), piFlags);
         PendingIntent repinIntent = PendingIntent.getService(
-                this, 2, new Intent(this, RearGuardService.class).setAction(ACTION_REPIN_NOW), piFlags);
+                this, 2, new Intent(this, RearGuardService.class).setAction(ACTION_REPIN_NOW)
+                        .setIdentifier(Long.toString(notificationEpoch)).putExtra("epoch", notificationEpoch), piFlags);
         PendingIntent stopIntent = PendingIntent.getService(
                 this, 3, new Intent(this, RearGuardService.class)
                         .setAction(ACTION_STOP)

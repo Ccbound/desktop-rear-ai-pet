@@ -1,0 +1,10 @@
+{
+  "name": "xiaomi-rear-pet-diag",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "npx wrangler@4 dev",
+    "deploy": "npx wrangler@4 deploy",
+    "test": "node --test test/worker.test.mjs"
+  }
+}

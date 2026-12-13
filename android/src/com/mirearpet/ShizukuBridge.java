@@ -747,7 +747,7 @@ public final class ShizukuBridge {
         if (diag.contains("未连接") || diag.contains("连接已变更")) {
             return "Shizuku 服务已断开，请打开 Shizuku 点击「启动」后再试";
         }
-        return "未能开启背屏桌宠，请重试一次（若多次失败可在底部高级设置复制诊断信息）";
+        return "未能开启背屏桌宠，请重试一次（若多次失败可在底部高级设置复制诊断日志）";
     }
 
     private static boolean awaitRearReady(Context app, int displayId, long previousReadySeq, BooleanSupplier allowed) {
@@ -779,9 +779,10 @@ public final class ShizukuBridge {
                                      boolean force, String mode, LaunchCallback cb) {
         final Context app = ctx.getApplicationContext();
         boolean coldStart = !"guard_repin".equals(mode);
+        boolean transition = !coldStart && !force && RearGuardService.lockTransition();
         BooleanSupplier allowed = () -> displayId == 1 && !isProjectionInFlight()
                 && RearGuardService.canGuardRun(guardGen, force)
-                && (force || isDisplayAwake(app, displayId))
+                && (force || (transition ? RearGuardService.lockTransition() : isDisplayAwake(app, displayId)))
                 && (!coldStart || frontIsOffAndLocked(app));
         EXEC.execute(() -> {
             if (!allowed.getAsBoolean()) {
@@ -805,9 +806,9 @@ public final class ShizukuBridge {
                     app.getPackageName(),
                     String.valueOf(displayId),
                     url,
-                    force && !coldStart ? "notification" : "automatic"
+                    force && !coldStart ? "notification" : transition ? "lock" : "automatic"
             };
-            ShellResult res = runShellSync(helperCmd, 12000L, allowed);
+            ShellResult res = runShellSync(helperCmd, 12000L, allowed, true);
             String out = res.output == null ? "" : res.output.trim();
             if (!out.contains("OK:already_on_rear")) {
                 DiagLog.log("Guard", mode + " exit=" + res.exitCode + " " + out);
@@ -826,6 +827,7 @@ public final class ShizukuBridge {
                 requestBinderFromManager(app);
             }
             if (!isBinderAlive() || !isPermissionGranted()) {
+                DiagLog.snapshot("Shizuku 未授权或未连接");
                 DiagLog.log("Diag", "Shizuku 未授权或未连接");
                 postCallback(cb, false, "Shizuku 未授权或未连接");
                 return;
@@ -839,9 +841,10 @@ public final class ShizukuBridge {
                     app.getPackageName()
             };
             ShellResult res = runShellSync(cmd, 12000L);
-            DiagLog.log("Diag", "exit=" + res.exitCode + "\n" + res.output);
+            DiagLog.snapshot(res.output);
+            DiagLog.log("Diag", "快照 exit=" + res.exitCode);
             postCallback(cb, res.ok, res.ok
-                    ? "已采集当前状态，可点击「复制诊断信息」发送反馈"
+                    ? "已采集当前状态，可点击「复制诊断日志」发送反馈"
                     : "状态采集未完成，请确认 Shizuku 正在运行后再试");
         });
     }
@@ -940,9 +943,10 @@ public final class ShizukuBridge {
         try (BufferedReader reader = new BufferedReader(new InputStreamReader(handle.stdoutStream, StandardCharsets.UTF_8))) {
             String line;
             while ((line = reader.readLine()) != null) {
+                DiagLog.wakeResult(line);
                 DiagLog.log("KeepAlive", line);
-                boolean acquired = line.contains("rear_wakelock=ACQUIRED") || line.contains("rear_wakelock=RESUMED");
-                boolean failed = line.contains("WAKELOCK:NO_MATCH") || line.contains("rear_wakelock=ERR")
+                boolean acquired = line.startsWith("WAKELOCK:ACQUIRED");
+                boolean failed = line.contains("WAKELOCK:NO_MATCH") || line.startsWith("WAKELOCK:INVOKE_FAILED")
                         || line.contains("rear_wakelock_resume_err");
                 if (acquired || failed) {
                     DAEMON_EXEC.execute(() -> {

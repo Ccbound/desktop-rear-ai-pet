@@ -1,6 +1,11 @@
 package com.mirearpet;
 
 import android.os.Handler;
+import android.os.Build;
+import android.content.Context;
+import org.json.*;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
 import android.os.Looper;
 
 import java.text.SimpleDateFormat;
@@ -19,8 +24,29 @@ public final class DiagLog {
         void onLogUpdated();
     }
 
-    private static final int MAX_LINES = 60;
-    private static final List<String> LINES = new ArrayList<>();
+    private static final int MAX_LINES = 200;
+    private static final List<Event> LINES = new ArrayList<>(MAX_LINES + 1);
+
+    private static final class Event {
+        final String time, elapsed, tag, message;
+
+        Event(String time, String elapsed, String tag, String message) {
+            this.time = time;
+            this.elapsed = elapsed;
+            this.tag = tag;
+            this.message = message;
+        }
+
+        JSONObject json() throws JSONException {
+            return new JSONObject().put("time", time).put("elapsed", elapsed)
+                    .put("tag", tag).put("message", message);
+        }
+
+        @Override public String toString() {
+            return "[" + time + "] [" + elapsed + "] [" + tag + "] " + message;
+        }
+    }
+
     private static final List<Listener> LISTENERS = new CopyOnWriteArrayList<>();
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
     private static volatile String serverBaseUrl = "";
@@ -53,121 +79,121 @@ public final class DiagLog {
         LISTENERS.remove(l);
     }
 
+    private static final ConcurrentHashMap<String, AtomicInteger> counts = new ConcurrentHashMap<>();
+    private static volatile String wake = "尚未获取", snapshot = "尚未采集";
+    static {
+        for (String key : ("screen_off screen_on guard_check refront_try refront_ok refront_fail "
+                + "recreate_try recreate_ok skip_eco skip_camera skip_call skip_yield skip_shz "
+                + "skip_front_aod skip_front_unlocked skip_already_vis skip_no_task wakelock_ok wakelock_fail").split(" "))
+            counts.put(key, new AtomicInteger());
+    }
+
+    static void count(String key) { counts.get(key).incrementAndGet(); }
+
+    static void result(boolean repin, boolean ok, String detail) {
+        if (detail.contains("OK:yield:") || detail.contains("OK:defer")) count("skip_yield");
+        else if (detail.contains("OK:no_rear_task")) count("skip_no_task");
+        else if (repin) count(ok && !detail.contains("pending") ? "refront_ok" : "refront_fail");
+        else if (ok && !detail.contains("pending")) count("recreate_ok");
+    }
+
+    static void wakeResult(String line) {
+        if (!line.startsWith("WAKELOCK:")) return;
+        wake = redact(line);
+        count(line.startsWith("WAKELOCK:ACQUIRED") ? "wakelock_ok" : "wakelock_fail");
+    }
+
+    static void snapshot(String value) { snapshot = redact(value); }
+
+    static String redact(String value) {
+        if (value == null) return "";
+        return value.replaceAll("(?i)\\b[a-z][a-z0-9+.-]*://[^\\s]+", "[URL]")
+                .replaceAll("(?i)((?:token|key|auth|secret)[\"']?\\s*[:=]\\s*)[^&\\n,;]+", "$1***")
+                .replaceAll("(?<!\\d)(?:\\d{1,3}\\.){3}\\d{1,3}(?!\\d)", "[IP]")
+                .replaceAll("(?i)(?<![a-f0-9:])(?:[a-f0-9]{0,4}:){2,7}[a-f0-9]{0,4}(?![a-f0-9:])", "[IP]");
+    }
+
+    private static boolean locked(Context ctx) {
+        android.app.KeyguardManager km = ctx.getSystemService(android.app.KeyguardManager.class);
+        return km != null && km.isKeyguardLocked();
+    }
+
+    static void frontSkip(Context ctx) {
+        int state = ShizukuBridge.getDisplayState(ctx, 0);
+        if (!locked(ctx)) count("skip_front_unlocked");
+        else if (state == android.view.Display.STATE_DOZE || state == android.view.Display.STATE_DOZE_SUSPEND)
+            count("skip_front_aod");
+    }
+
+    static String screens(Context ctx) {
+        return "d0=" + ShizukuBridge.getDisplayState(ctx, 0) + " d1=" + ShizukuBridge.getDisplayState(ctx, 1)
+                + " keyguardLocked=" + locked(ctx);
+    }
+
     public static void log(String tag, String msg) {
-        if (msg == null) msg = "";
-        String ts = new SimpleDateFormat("HH:mm:ss.SSS", Locale.US).format(new Date());
-        String[] split = msg.replace("\r", "").split("\n");
+        String category = tag.matches("Screen|Display|Guard|KeepAlive|Pet|Diag|Shell") ? tag
+                : tag.startsWith("Pet") || tag.equals("Web") ? "Pet"
+                : tag.equals("Bridge") || tag.equals("Helper") ? "Shell" : "Diag";
+        String safe = redact(msg);
         synchronized (LINES) {
-            for (String part : split) {
+            String ts = new SimpleDateFormat("HH:mm:ss.SSS", Locale.US).format(new Date());
+            double seconds = (android.os.SystemClock.elapsedRealtime() - android.os.Process.getStartElapsedRealtime()) / 1000.0;
+            String elapsed = String.format(Locale.US, "+%.3fs", seconds);
+            for (String part : safe.split("\\r?\\n")) {
                 if (part.trim().isEmpty()) continue;
-                LINES.add("[" + ts + "] [" + tag + "] " + part);
-                while (LINES.size() > MAX_LINES) {
-                    LINES.remove(0);
-                }
+                LINES.add(new Event(ts, elapsed, category, part));
+                if (LINES.size() > MAX_LINES) LINES.remove(0);
             }
         }
         notifyListeners();
     }
 
-    public static String getAllText() {
+    public static String getAllText() { return getTailText(MAX_LINES); }
+
+    static JSONObject buildStructuredJson(Context ctx, String note) throws JSONException {
+        JSONObject app = new JSONObject().put("package", ctx.getPackageName())
+                .put("version", AppUpdater.getLocalVersionName(ctx));
+        JSONObject device = new JSONObject().put("model", Build.MODEL).put("android", Build.VERSION.RELEASE)
+                .put("api", Build.VERSION.SDK_INT);
+        int d0 = ShizukuBridge.getDisplayState(ctx, 0);
+        boolean locked = locked(ctx);
+        JSONObject status = new JSONObject().put("shizuku", ShizukuBridge.isPermissionGranted() ? "OK"
+                : ShizukuBridge.isBinderAlive() ? "NO_PERM" : "OFF").put("guard", RearGuardService.isRunning)
+                .put("rotation", ShizukuBridge.getDisplayRotation(ctx, 1))
+                .put("d0", d0).put("d1", ShizukuBridge.getDisplayState(ctx, 1)).put("keyguardLocked", locked)
+                .put("lockedDim", locked && (d0 == 1 || d0 == 3 || d0 == 4)).put("lockedOff", locked && d0 == 1);
+        JSONObject counters = new JSONObject();
+        for (String name : new java.util.TreeSet<>(counts.keySet())) counters.put(name, counts.get(name).get());
+        JSONArray events = new JSONArray();
         synchronized (LINES) {
-            if (LINES.isEmpty()) return "（暂无日志）";
-            StringBuilder sb = new StringBuilder();
-            for (String l : LINES) {
-                sb.append(l).append('\n');
-            }
-            return sb.toString().trim();
+            for (Event event : LINES) events.put(event.json());
         }
+        return new JSONObject().put("schema_version", 1).put("app", app).put("device", device)
+                .put("status", status).put("counters", counters).put("wakelock", wake)
+                .put("events", events).put("diag_snapshot", snapshot).put("user_note", redact(note));
     }
 
-    /**
-     * Builds a concise diagnostic summary guaranteed to fit cleanly in a single chat message.
-     */
-    public static String getCompactSummary(String header, int maxChars) {
-        StringBuilder out = new StringBuilder();
-        if (header != null && !header.isEmpty()) {
-            out.append(header).append('\n');
-        }
-        List<String> snapshot;
-        synchronized (LINES) {
-            snapshot = new ArrayList<>(LINES);
-        }
-        if (snapshot.isEmpty()) {
-            out.append("(暂无日志)");
-            return out.toString();
-        }
-        List<String> picked = new ArrayList<>();
-        int used = out.length();
-        for (int i = snapshot.size() - 1; i >= 0; i--) {
-            String compact = compactLine(snapshot.get(i));
-            if (compact.isEmpty()) continue;
-            if (used + compact.length() + 1 > maxChars) {
-                break;
+    static String buildLocalReport(JSONObject data) {
+        StringBuilder text = new StringBuilder("背屏诊断 v").append(data.optJSONObject("app").optString("version"))
+                .append(" / ").append(Build.MODEL).append(" / Android ").append(Build.VERSION.RELEASE)
+                .append(" API ").append(Build.VERSION.SDK_INT);
+        for (String group : new String[]{"status", "counters"}) {
+            JSONObject obj = data.optJSONObject(group);
+            text.append("\n");
+            java.util.Iterator<String> keys = obj.keys();
+            while (keys.hasNext()) {
+                String key = keys.next();
+                text.append(key).append("=").append(obj.opt(key)).append(" ");
             }
-            picked.add(compact);
-            used += compact.length() + 1;
         }
-        for (int i = picked.size() - 1; i >= 0; i--) {
-            out.append(picked.get(i));
-            if (i > 0) out.append('\n');
+        text.append("\nWakeLock ").append(data.optString("wakelock")).append("\n").append(data.optString("user_note"));
+        JSONArray events = data.optJSONArray("events");
+        for (int i = 0; i < events.length(); i++) {
+            JSONObject e = events.optJSONObject(i);
+            text.append("\n").append(e.optString("time")).append(" ").append(e.optString("elapsed"))
+                    .append(" [").append(e.optString("tag")).append("] ").append(e.optString("message"));
         }
-        return out.toString().trim();
-    }
-
-    private static String compactLine(String raw) {
-        if (raw == null) return "";
-        String s = raw.trim();
-        if (s.contains("LOG:roots_before") || s.contains("LOG:roots_after")
-                || s.contains("LOG:start mode=") || s.contains("LOG:am_start_pet=")
-                || s.contains("LOG:bring_main=Starting:") || s.contains("LOG:wait_hidden CONFIRMED")
-                || s.contains("LOG:withdraw_target") || s.contains("LOG:removeTask(")
-                || s.contains("withdraw exit=0") || s.contains("auto-withdraw exit=0")
-                || s.contains("onStop(d=0) 已完成") || s.contains("主屏暂存自动退后台")
-                || s.contains("贴桌传感器就绪: true") || s.contains("launchOnRearDisplay start")
-                || s.contains("检测到已有背屏实例") || s.contains("RearPetActivity.onStart ")
-                || s.contains("RearPetActivity.onCreate ")) {
-            return "";
-        }
-        String ts = "";
-        if (s.length() >= 10 && s.charAt(0) == '[' && s.charAt(9) == '.') {
-            ts = s.substring(4, 9) + " ";
-            s = s.replaceFirst("^\\[[^\\]]+\\]\\s*", "");
-        }
-        s = s.replaceFirst("^\\[(PetAct|Helper|Web|Guard|Pet|Bridge|KeepAlive)\\]\\s*", "");
-        s = s.replace("com.mirearpet/.", ".")
-                .replace("com.mirearpet", "pkg")
-                .replace("com.xiaomi.subscreencenter/.SubScreenLauncher", "SubScr")
-                .replace("android.hardware.input.InputManagerGlobal", "IM")
-                .replace("RearPetActivity.onConfigChanged ", "cfg ")
-                .replace("RearPetActivity.onResume ", "res ")
-                .replace("RearPetActivity.onPause ", "pau ")
-                .replace("RearPetActivity.onStop ", "stp ")
-                .replace("RearPetActivity.onDestroy ", "dst ")
-                .replace("RearPetActivity.", "Pet.")
-                .replace("displayId=", "d")
-                .replace(" size=", " ")
-                .replaceAll(" dpi=\\d+", "")
-                .replaceAll(" taskId=\\d+", "")
-                .replace("在 d1 原生创建 WebView -> ", "mkWeb ")
-                .replace("onPageFinished ", "web ")
-                .replace(" view=", " ")
-                .replace("LOG:wakeDisplay(1) via IM ok=true", "wk1=ok")
-                .replace("LOG:rear_wakelock=", "wl=")
-                .replace("OK:moved:", "mvOK:")
-                .replace("OK:withdrawn:", "wdOK:")
-                .replace("OK:guard_rebuilt:", "grdOK:")
-                .replace("背屏竖屏(", "rot(")
-                .replace(")，请求横屏", ")")
-                .replace("贴桌休眠(", "slp(")
-                .replace("退出休眠(", "wk(")
-                .replace("安全熔断：抵达背屏 ", "ABORT:")
-                .replace("背屏实例被拉回主屏(", "EX_D0(")
-                .replace("，立即自毁", "");
-        String line = ts + s.trim();
-        if (line.length() > 56) {
-            line = line.substring(0, 53) + "...";
-        }
-        return line;
+        return text.append("\n系统快照\n").append(data.optString("diag_snapshot")).toString();
     }
 
     public static String getTailText(int maxLines) {
@@ -185,6 +211,7 @@ public final class DiagLog {
     public static void clear() {
         synchronized (LINES) {
             LINES.clear();
+            snapshot = "尚未采集";
         }
         notifyListeners();
     }

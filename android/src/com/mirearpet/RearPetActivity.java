@@ -54,6 +54,14 @@ import java.util.Locale;
 public class RearPetActivity extends Activity {
     public static final String PREFS_NAME = "mi_rear_pet";
 
+    private boolean lifecycleResumed, windowFocused;
+    private void updateVisibility(String event) {
+        if (rearInstanceRef.get() != this) return;
+        isVisible = lifecycleResumed && windowFocused && currentDisplayId() == 1;
+        DiagLog.log("Pet", event + " resumed=" + lifecycleResumed + " focused=" + windowFocused
+                + " visible=" + isVisible);
+    }
+
     public static volatile boolean isVisible = false;
     public static volatile int activeDisplayId = -1;
     private static volatile long rearReadySeq;
@@ -363,6 +371,11 @@ public class RearPetActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        if (getIntent().getBooleanExtra("existing_only", false)) {
+            DiagLog.log("Pet", "原位拉回时任务已消失");
+            finish();
+            return;
+        }
         if (rejectUnsafeGuardLanding(getIntent())) return;
         if (!isFrontFullscreenMode()) {
             rearInstanceRef = new WeakReference<>(this);
@@ -873,7 +886,8 @@ public class RearPetActivity extends Activity {
         super.onResume();
         if (isFinishing() || rootLayout == null || rejectMisplacedStrictRear()) return;
         if (!isFrontFullscreenMode()) {
-            isVisible = true;
+            lifecycleResumed = true;
+            updateVisibility("resume");
             updateTrackedDisplayId();
         }
         applyImmersive();
@@ -889,6 +903,8 @@ public class RearPetActivity extends Activity {
 
     @Override
     protected void onPause() {
+        lifecycleResumed = false;
+        updateVisibility("pause");
         logLifecycle("onPause");
         if (!isFrontFullscreenMode()) {
             isVisible = false;
@@ -910,6 +926,8 @@ public class RearPetActivity extends Activity {
             DiagLog.log("PetAct", "onStop(d=0) 已完成，主屏图层已解绑");
         }
         logLifecycle("onStop");
+        lifecycleResumed = windowFocused = false;
+        updateVisibility("stop");
         super.onStop();
     }
 
@@ -953,6 +971,10 @@ public class RearPetActivity extends Activity {
     @Override
     public void onWindowFocusChanged(boolean hasFocus) {
         super.onWindowFocusChanged(hasFocus);
+        boolean lostFocus = windowFocused && !hasFocus && lifecycleResumed && rearInstanceRef.get() == this;
+        windowFocused = hasFocus;
+        updateVisibility("focus");
+        if (lostFocus && currentDisplayId() == 1) RearGuardService.notifyRearPetLostTop();
         if (isFinishing() || rootLayout == null || rejectMisplacedStrictRear()) return;
         if (hasFocus) {
             if (abortIfBouncedToMainScreen("focus")) return;

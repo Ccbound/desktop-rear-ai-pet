@@ -220,6 +220,73 @@ public class RearGuardService extends Service implements ShizukuBridge.Listener 
         }, quickRefrontToken, delayMs);
     }
 
+
+    private volatile long lockUntil;
+    private long nextLockWindow;
+    private int lockStep;
+    private boolean checkingLock;
+    private final Runnable lockCheck = new Runnable() {
+        public void run() {
+            if (!isRunning || !inLockWindow() || blocked()) return;
+            if (rearVisible()) {
+                DiagLog.count("skip_already_vis");
+                lockUntil = 0;
+                return;
+            }
+            checkingLock = true;
+            try { maybeRepin(false); }
+            finally { checkingLock = false; }
+            if (++lockStep < 3) handler.postDelayed(this, lockStep == 1 ? 450 : 850);
+        }
+    };
+
+    private void stopLockChecks() {
+        lockUntil = 0;
+        handler.removeCallbacks(lockCheck);
+    }
+
+    private boolean rearVisible() {
+        return RearPetActivity.isVisible && RearPetActivity.activeDisplayId == 1
+                && ShizukuBridge.getDisplayState(this, 1) == Display.STATE_ON;
+    }
+
+    boolean inLockWindow() {
+        return SystemClock.elapsedRealtime() < lockUntil;
+    }
+
+    private boolean blocked() {
+        String reason = ecoSleeping ? "skip_eco" : (cameraGuardPaused || !activeCameraIds.isEmpty()) ? "skip_camera" : isCallActive() ? "skip_call" : null;
+        if (reason != null) DiagLog.count(reason);
+        return reason != null;
+    }
+
+    private void screenEvent(String action) {
+        boolean off = Intent.ACTION_SCREEN_OFF.equals(action);
+        if (off || Intent.ACTION_SCREEN_ON.equals(action)) {
+            DiagLog.count(off ? "screen_off" : "screen_on");
+            DiagLog.log("Screen", action + " " + DiagLog.screens(this) + " ecoSleeping=" + ecoSleeping
+                    + " cameraPaused=" + (cameraGuardPaused || !activeCameraIds.isEmpty()) + " callActive=" + isCallActive()
+                    + " petVisible=" + RearPetActivity.isVisible);
+        }
+        long now = SystemClock.elapsedRealtime();
+        if (!off) {
+            lockUntil = 0;
+            handler.removeCallbacks(lockCheck);
+        } else if (isRunning && now >= nextLockWindow && !blocked()) {
+            lockUntil = now + 2000;
+            nextLockWindow = now + 6000;
+            lockStep = 0;
+            refrontAttempts = 0;
+            handler.postDelayed(lockCheck, 200);
+        }
+    }
+
+
+    static boolean lockTransition() {
+        RearGuardService svc = activeInstance;
+        return svc != null && svc.inLockWindow();
+    }
+
     private final Runnable check = () -> maybeRepin(false);
 
     private void scheduleCheck(long delayMs) {
@@ -400,7 +467,9 @@ public class RearGuardService extends Service implements ShizukuBridge.Listener 
     private final DisplayManager.DisplayListener displayListener = new DisplayManager.DisplayListener() {
         @Override public void onDisplayAdded(int id) { displayChanged(id); }
         @Override public void onDisplayRemoved(int id) { displayChanged(id); }
-        @Override public void onDisplayChanged(int id) { displayChanged(id); }
+        @Override public void onDisplayChanged(int id) {
+            displayChanged(id);
+        }
 
         private void displayChanged(int id) {
             if (!isRunning || (id != Display.DEFAULT_DISPLAY && id != guardDisplayId)) return;
@@ -412,6 +481,7 @@ public class RearGuardService extends Service implements ShizukuBridge.Listener 
                 if (state == rearDisplayState) return;
                 rearDisplayState = state;
             }
+            DiagLog.log("Display", DiagLog.screens(RearGuardService.this));
             if (state == Display.STATE_ON) resampleEcoSensor();
             else reconcileEcoSensor();
             scheduleCheck(220);
@@ -422,12 +492,13 @@ public class RearGuardService extends Service implements ShizukuBridge.Listener 
         @Override
         public void onReceive(Context context, Intent intent) {
             String action = intent.getAction();
+            screenEvent(action);
             if (Intent.ACTION_SCREEN_ON.equals(action) || Intent.ACTION_USER_PRESENT.equals(action)) {
                 resampleEcoSensor();
             } else if (Intent.ACTION_SCREEN_OFF.equals(action)) {
                 handler.removeCallbacks(checkSensorAfterWake);
             }
-            scheduleCheck(Intent.ACTION_SCREEN_OFF.equals(action) ? 180 : 350);
+            if (!Intent.ACTION_SCREEN_OFF.equals(action)) scheduleCheck(350);
         }
     };
 
@@ -550,7 +621,10 @@ public class RearGuardService extends Service implements ShizukuBridge.Listener 
 
     private void maybeRepin(boolean force) {
         long expectedGen = guardGen;
-        if (!isRunning || !ensureShizuku() || !canGuardRun(expectedGen, force)
+        DiagLog.count("guard_check");
+        if (!isRunning || blocked() || (!force && inLockWindow() && !checkingLock)) return;
+        if (!ensureShizuku()) { DiagLog.count("skip_shz"); return; }
+        if (!isRunning || !canGuardRun(expectedGen, force)
                 || repinInFlight || ShizukuBridge.isProjectionInFlight()) {
             if (force) android.widget.Toast.makeText(this, "请确认 Shizuku 与常驻状态", android.widget.Toast.LENGTH_SHORT).show();
             return;
@@ -565,33 +639,36 @@ public class RearGuardService extends Service implements ShizukuBridge.Listener 
             projectFromNotification(expectedGen);
             return;
         }
-        if (!ShizukuBridge.isDisplayAwake(this, 1)) {
+        if (!inLockWindow() && !ShizukuBridge.isDisplayAwake(this, 1)) {
             if (!hasTask) markPaused();
             return;
         }
-        if (hasTask && RearPetActivity.isRearReady() && RearPetActivity.isVisible && RearPetActivity.activeDisplayId == 1
-                && ShizukuBridge.isDisplayAwake(this, 1)) {
+        if (hasTask && RearPetActivity.isRearReady() && rearVisible()) {
+            DiagLog.count("skip_already_vis");
             if (rearPaused || refrontAttempts != 0 || directAttempts != 0 || rebuildAttempted) {
                 resetRecovery();
                 updateNotification();
             }
             return;
         }
-        if (!hasTask || rearPaused) {
+        if (!hasTask || (rearPaused && !inLockWindow() && refrontAttempts >= 2)) {
             recover();
             return;
         }
 
         long now = SystemClock.elapsedRealtime();
         long retryDelay = refrontAttempts == 0 ? 3500L : 8000L;
-        if (now - lastRepinAt < retryDelay) {
+        if (!inLockWindow() && now - lastRepinAt < retryDelay) {
             scheduleCheck(retryDelay - (now - lastRepinAt));
             return;
         }
         lastRepinAt = now;
         repinInFlight = true;
+        DiagLog.count("refront_try");
         ShizukuBridge.guardRepinOnRearDisplay(this, guardUrl, guardDisplayId, expectedGen, false, (ok, detail) -> {
             repinInFlight = false;
+            DiagLog.result(true, ok, detail);
+            if (ok && (detail.contains("OK:already_on_rear") || detail.contains("_visible"))) stopLockChecks();
             if (!canGuardRun(expectedGen, false)) return;
             boolean pending = detail.contains("OK:refront_pending:");
             if (detail.contains("FAIL:wrong_display:")) {
@@ -635,6 +712,7 @@ public class RearGuardService extends Service implements ShizukuBridge.Listener 
         long expectedGen = guardGen;
         if (!canGuardRun(expectedGen, false) || repinInFlight) return;
         if (!ShizukuBridge.frontIsOffAndLocked(this)) {
+            DiagLog.frontSkip(this);
             markPaused();
             return;
         }
@@ -650,8 +728,10 @@ public class RearGuardService extends Service implements ShizukuBridge.Listener 
         }
         nextRecoveryAt = now + RECOVERY_MS;
         repinInFlight = true;
+        DiagLog.count("recreate_try");
         ShizukuBridge.recoverRearDisplay(this, guardUrl, guardDisplayId, expectedGen, false, rebuild, (ok, detail) -> {
             repinInFlight = false;
+            DiagLog.result(false, ok, detail);
             if (!canGuardRun(expectedGen, false)) return;
             if (detail.contains("FAIL:wrong_display:")) {
                 notifyUnsafeLanding();
@@ -732,6 +812,7 @@ public class RearGuardService extends Service implements ShizukuBridge.Listener 
 
     @Override
     public void onDestroy() {
+        handler.removeCallbacks(lockCheck);
         if (activeInstance == this) {
             activeInstance = null;
         }

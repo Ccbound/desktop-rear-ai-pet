@@ -8,7 +8,7 @@ import java.util.zip.GZIPOutputStream;
 
 final class DiagUploader {
     // 绑定域名后填入 https://diag.<你的域名>/api/v1/reports
-    static final String DEFAULT_UPLOAD_ENDPOINT = "";
+    static final String DEFAULT_UPLOAD_ENDPOINT = "https://diag.7392051.xyz/api/v1/reports";
 
     static String endpoint(SharedPreferences prefs) {
         return prefs.getString("diag_upload_endpoint", DEFAULT_UPLOAD_ENDPOINT).trim();

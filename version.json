@@ -1,7 +1,7 @@
 {
-  "version_code": 20,
-  "version_name": "2.1.6",
-  "apk_url": "https://github.com/nzz0991999-ai/xiaomi-rear-ai-pet/releases/download/v2.1.6/MiRearPet.apk",
-  "apk_sha256": "783885f69b5d42453ec2fdd6cbe17e2ab71fe27471f977963a5d980f7d0154d3",
-  "notes": "修复锁屏和息屏显示切换时桌宠退出背屏的问题。诊断日志按事件、计数和状态分组，支持脱敏后复制。"
+  "version_code": 21,
+  "version_name": "2.1.7",
+  "apk_url": "https://github.com/nzz0991999-ai/xiaomi-rear-ai-pet/releases/download/v2.1.7/MiRearPet.apk",
+  "apk_sha256": "4094d3063f6f03ba668f984d14d1af00c59e99404bf5335e565805ebff3bee4d",
+  "notes": "启用按需云端故障诊断。遇到问题时，手动确认上传脱敏报告即可生成 6 位反馈短码。默认不会在后台自动上传。"
 }

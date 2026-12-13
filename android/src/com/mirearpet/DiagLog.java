@@ -105,12 +105,27 @@ public final class DiagLog {
 
     static void snapshot(String value) { snapshot = redact(value); }
 
+    private static final java.util.regex.Pattern IPV6 = ipv6Pattern();
+
+    private static java.util.regex.Pattern ipv6Pattern() {
+        String h = "[a-f0-9]{1,4}";
+        StringBuilder forms = new StringBuilder("(?i)(?<![\\w:])(?:(?:" + h + ":){7}" + h);
+        // A single :: replaces at least one group. Keep a bare :: as a log separator.
+        forms.append("|::").append(h).append("(?::").append(h).append("){0,6}");
+        for (int left = 1; left <= 7; left++) {
+            forms.append("|(?:").append(h).append(":){").append(left).append("}:");
+            if (left < 7) forms.append("(?:").append(h).append("(?::").append(h)
+                    .append("){0,").append(6 - left).append("})?");
+        }
+        return java.util.regex.Pattern.compile(forms.append(")(?![\\w:])").toString());
+    }
+
     static String redact(String value) {
         if (value == null) return "";
-        return value.replaceAll("(?i)\\b[a-z][a-z0-9+.-]*://[^\\s]+", "[URL]")
+        String safe = value.replaceAll("(?i)\\b[a-z][a-z0-9+.-]*://[^\\s]+", "[URL]")
                 .replaceAll("(?i)((?:token|key|auth|secret)[\"']?\\s*[:=]\\s*)[^&\\n,;]+", "$1***")
-                .replaceAll("(?<!\\d)(?:\\d{1,3}\\.){3}\\d{1,3}(?!\\d)", "[IP]")
-                .replaceAll("(?i)(?<![a-f0-9:])(?:[a-f0-9]{0,4}:){2,7}[a-f0-9]{0,4}(?![a-f0-9:])", "[IP]");
+                .replaceAll("(?<!\\d)(?:\\d{1,3}\\.){3}\\d{1,3}(?!\\d)", "[IP]");
+        return IPV6.matcher(safe).replaceAll("[IP]");
     }
 
     private static boolean locked(Context ctx) {

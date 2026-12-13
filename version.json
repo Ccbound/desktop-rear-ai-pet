@@ -1,7 +1,7 @@
 {
-  "version_code": 19,
-  "version_name": "2.1.5",
-  "apk_url": "https://github.com/nzz0991999-ai/xiaomi-rear-ai-pet/releases/download/v2.1.5/MiRearPet.apk",
-  "apk_sha256": "617146f1de76007d55145b0256f46f87b3a4874b8a4e7052798387d9524c130a",
-  "notes": "全新极简首页与 3 步快速开通引导，一键开启背屏桌宠并自动保持背屏常驻，新增防掉线体检与多线路实时进度更新。"
+  "version_code": 20,
+  "version_name": "2.1.6",
+  "apk_url": "https://github.com/nzz0991999-ai/xiaomi-rear-ai-pet/releases/download/v2.1.6/MiRearPet.apk",
+  "apk_sha256": "783885f69b5d42453ec2fdd6cbe17e2ab71fe27471f977963a5d980f7d0154d3",
+  "notes": "修复锁屏和息屏显示切换时桌宠退出背屏的问题。诊断日志按事件、计数和状态分组，支持脱敏后复制。"
 }

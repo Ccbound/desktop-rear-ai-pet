@@ -326,21 +326,35 @@ public class RearPetActivity extends Activity {
         }
     }
 
+    // Pull typed JSON through the existing bridge. No preference data becomes script source.
+    static void applyConfigLive() {
+        for (RearPetActivity act : new RearPetActivity[]{rearInstanceRef.get(), frontInstanceRef.get()}) {
+            if (act == null) continue;
+            act.runOnUiThread(() -> {
+                if (!act.isFinishing() && !act.isDestroyed() && act.webView != null) {
+                    act.webView.evaluateJavascript(
+                            "window.__applyAppConfig && window.__applyAppConfig(JSON.parse(AndroidPetBridge.getConfigJson() || '{}'))",
+                            null);
+                }
+            });
+        }
+    }
+
     private final class PetJsBridge {
         @JavascriptInterface
         public String getConfigJson() {
-            return getSharedPreferences(PREFS_NAME, MODE_PRIVATE).getString("web_cfg_json", "");
+            return Appearance.read(getSharedPreferences(PREFS_NAME, MODE_PRIVATE)).toString();
         }
 
         @JavascriptInterface
         public void saveConfigJson(String json) {
             if (json == null || json.length() > 4096 || json.getBytes(StandardCharsets.UTF_8).length > 4096) return;
-            getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit().putString("web_cfg_json", json).apply();
+            getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit().putString("web_cfg_json", Appearance.clean(json).toString()).apply();
         }
 
         @JavascriptInterface
         public String getPetMood() {
-            return getSharedPreferences(PREFS_NAME, MODE_PRIVATE).getString("pet_mood", "idle");
+            return getSharedPreferences(PREFS_NAME, MODE_PRIVATE).getString("pet_mood", "");
         }
 
         @JavascriptInterface
@@ -671,6 +685,7 @@ public class RearPetActivity extends Activity {
                 if (!isMatchingTargetUrl(url)) {
                     return;
                 }
+                if (view == webView && !pageLoadHadError) applyConfigLive();
                 int curD = currentDisplayId();
                 int dState = ShizukuBridge.getDisplayState(RearPetActivity.this, curD);
                 int curRot = ShizukuBridge.getDisplayRotation(RearPetActivity.this, curD);

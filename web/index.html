@@ -1044,12 +1044,12 @@
         </label>
         <label class="slider-group">
           眼睛大小
-          <input type="range" id="deskEyeScale" min="0.65" max="1.35" step="0.05" />
+          <input type="range" id="deskEyeScale" min="0.65" max="1.35" step="0.01" />
           <span id="deskEyeScaleVal">1.0</span>
         </label>
         <label class="slider-group">
           亮度
-          <input type="range" id="deskBright" min="0.35" max="1.0" step="0.05" />
+          <input type="range" id="deskBright" min="0.3" max="1.0" step="0.01" />
           <span id="deskBrightVal">78%</span>
         </label>
         <button class="btn" id="deskClockToggle">空闲时钟: 开</button>
@@ -1243,11 +1243,11 @@
       </div>
       <div class="modal-row">
         <span>眼睛大小 (<b id="mobScaleVal">1.0</b>)</span>
-        <input type="range" id="mobEyeScale" min="0.65" max="1.35" step="0.05" />
+        <input type="range" id="mobEyeScale" min="0.65" max="1.35" step="0.01" />
       </div>
       <div class="modal-row">
         <span>OLED 亮度 (<b id="mobBrightVal">78%</b>)</span>
-        <input type="range" id="mobBright" min="0.3" max="1.0" step="0.05" />
+        <input type="range" id="mobBright" min="0.3" max="1.0" step="0.01" />
       </div>
       <div class="modal-row">
         <span>空闲时显示微弱时钟</span>
@@ -1293,16 +1293,30 @@
 
       const nativeBridge = window.AndroidPetBridge || null;
 
+      function configPatch(input) {
+        const out = {};
+        if (!input || typeof input !== "object" || Array.isArray(input)) return out;
+        for (const [key, min, max] of [["safeLeft", 0, 42], ["eyeScale", .65, 1.35], ["brightness", .3, 1]]) {
+          if (Number.isFinite(input[key])) out[key] = Math.max(min, Math.min(max, input[key]));
+        }
+        for (const key of ["showClock", "showCutout"]) {
+          if (typeof input[key] === "boolean") out[key] = input[key];
+        }
+        if (VALID_MOODS.includes(input.petMood)) out.petMood = input.petMood;
+        if (input.manualMood === "auto" || VALID_MOODS.includes(input.manualMood)) out.manualMood = input.manualMood;
+        return out;
+      }
+
       let cfg = { ...DEFAULT_CFG };
       try {
         const saved = JSON.parse(localStorage.getItem("mi_rear_pet_cfg_v1") || "{}");
-        cfg = { ...DEFAULT_CFG, ...saved };
+        cfg = { ...DEFAULT_CFG, ...configPatch(saved) };
       } catch (_) {}
       if (nativeBridge) {
         try {
           const nativeCfgRaw = nativeBridge.getConfigJson?.();
           if (nativeCfgRaw) {
-            cfg = { ...cfg, ...JSON.parse(nativeCfgRaw) };
+            cfg = { ...cfg, ...configPatch(JSON.parse(nativeCfgRaw)) };
           }
           const nativeMood = nativeBridge.getPetMood?.();
           if (nativeMood && VALID_MOODS.includes(nativeMood)) {
@@ -1533,6 +1547,15 @@
           updateMoodPickerUi();
           renderBadges();
         }
+      };
+
+      window.__applyAppConfig = (input) => {
+        const patch = configPatch(input);
+        if (patch.petMood === "idle" && cfg.petMood !== "idle") idleStart = performance.now();
+        Object.assign(cfg, patch);
+        // Native already persisted this change. Avoid echoing stale snapshots back.
+        try { localStorage.setItem("mi_rear_pet_cfg_v1", JSON.stringify(cfg)); } catch (_) {}
+        applyConfig();
       };
 
       function applyConfig() {
@@ -1848,8 +1871,11 @@
         dpr = Math.min(window.devicePixelRatio || 1, maxDpr);
         cw = Math.max(100, layoutW);
         ch = Math.max(100, layoutH);
-        canvas.width = Math.round(cw * dpr);
-        canvas.height = Math.round(ch * dpr);
+        // Assigning either dimension clears the canvas, even when unchanged.
+        const width = Math.round(cw * dpr);
+        const height = Math.round(ch * dpr);
+        if (canvas.width !== width) canvas.width = width;
+        if (canvas.height !== height) canvas.height = height;
         ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       }
       window.addEventListener("resize", resizeCanvas);

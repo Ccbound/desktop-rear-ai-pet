@@ -1,7 +1,7 @@
 {
-  "version_code": 21,
-  "version_name": "2.1.7",
-  "apk_url": "https://github.com/nzz0991999-ai/xiaomi-rear-ai-pet/releases/download/v2.1.7/MiRearPet.apk",
-  "apk_sha256": "4094d3063f6f03ba668f984d14d1af00c59e99404bf5335e565805ebff3bee4d",
-  "notes": "启用按需云端故障诊断。遇到问题时，手动确认上传脱敏报告即可生成 6 位反馈短码。默认不会在后台自动上传。"
+  "version_code": 22,
+  "version_name": "2.1.8",
+  "apk_url": "https://github.com/nzz0991999-ai/xiaomi-rear-ai-pet/releases/download/v2.1.8/MiRearPet.apk",
+  "apk_sha256": "99ac10dc598e3f4624cba38fa50eac37a8cddfb151857a3701fedbec1be108e4",
+  "notes": "新增外观自动与手动切换，可在手机上实时调整桌宠大小、亮度、摄像头避让和待机时钟。支持快捷切换最近 3 个电脑地址。修复状态栏重叠，统一使用深色圆角弹窗，精简反馈入口。"
 }

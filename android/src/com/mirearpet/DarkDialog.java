@@ -1,5 +1,6 @@
 package com.mirearpet;
 
+import android.app.Activity;
 import android.app.Dialog;
 import android.content.Context;
 import android.content.DialogInterface;
@@ -119,6 +120,10 @@ final class DarkDialog {
     }
 
     void show() {
+        if (context instanceof Activity) {
+            Activity host = (Activity) context;
+            if (host.isFinishing() || host.isDestroyed()) return;
+        }
         body.addView(actions);
         dialog.show();
         dialog.getWindow().setLayout(Math.min(dp(440), context.getResources()

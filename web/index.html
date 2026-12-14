@@ -6,8 +6,13 @@
   <meta name="theme-color" content="#000000" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="mobile-web-app-capable" content="yes" />
-  <link rel="manifest" href="/manifest.json" />
-  <link rel="icon" href="/icon.svg" type="image/svg+xml" />
+  <script>
+    if (location.protocol !== "file:") {
+      for (const [rel, href] of [["manifest", "/manifest.json"], ["icon", "/icon.svg"]]) {
+        document.head.appendChild(Object.assign(document.createElement("link"), { rel, href }));
+      }
+    }
+  </script>
   <title>Mi Rear AI Pet</title>
   <style>
     :root {
@@ -105,7 +110,9 @@
       background: #000;
     }
 
-    body:not(.preview-mode) .camera-overlay,
+    body:not(.preview-mode):not(.app-preview) .camera-overlay,
+    body.app-preview #settingsCorner,
+    body.app-preview #settingsModal,
     body:not(.preview-mode) .preview-header,
     body:not(.preview-mode) .preview-dock,
     body:not(.preview-mode) .setup-console {
@@ -580,7 +587,7 @@
       overflow: hidden;
     }
 
-    /* Realistic Leica Dual-Lens Cutout Overlay (Desktop Preview Only) */
+    /* Realistic Leica Dual-Lens Cutout Overlay (Desktop and App previews) */
     .camera-overlay {
       position: absolute;
       inset: 0;
@@ -1266,8 +1273,10 @@
   <script>
     (() => {
       const params = new URLSearchParams(location.search);
-      const isPreview = params.get("preview") === "1";
-      const isStandalone = location.protocol === "file:" || params.get("standalone") === "1";
+      const isAppPreview = params.get("app_preview") === "1";
+      if (isAppPreview) document.body.classList.add("app-preview");
+      const isPreview = !isAppPreview && params.get("preview") === "1";
+      const isStandalone = isAppPreview || location.protocol === "file:" || params.get("standalone") === "1";
       if (isPreview) document.body.classList.add("preview-mode");
 
       const VALID_MOODS = ["idle", "running", "waiting_user", "completed_unread", "failed"];
@@ -1308,7 +1317,7 @@
       }
 
       let cfg = { ...DEFAULT_CFG };
-      try {
+      if (!isAppPreview) try {
         const saved = JSON.parse(localStorage.getItem("mi_rear_pet_cfg_v1") || "{}");
         cfg = { ...DEFAULT_CFG, ...configPatch(saved) };
       } catch (_) {}
@@ -1328,6 +1337,7 @@
       if (cfg.manualMood !== "auto" && !VALID_MOODS.includes(cfg.manualMood)) cfg.manualMood = "auto";
 
       function saveCfg() {
+        if (isAppPreview) return;
         try { localStorage.setItem("mi_rear_pet_cfg_v1", JSON.stringify(cfg)); } catch (_) {}
         if (nativeBridge) {
           try {
@@ -1478,6 +1488,10 @@
       };
 
       function getActiveState() {
+        // The bundled page has no PC stream. Auto previews the connected idle state.
+        if (isAppPreview) {
+          return { hub_online: true, providers: {}, combined: cfg.manualMood === "auto" ? "idle" : cfg.manualMood };
+        }
         if (isStandalone) {
           return {
             hub_online: true,
@@ -1554,7 +1568,7 @@
         if (patch.petMood === "idle" && cfg.petMood !== "idle") idleStart = performance.now();
         Object.assign(cfg, patch);
         // Native already persisted this change. Avoid echoing stale snapshots back.
-        try { localStorage.setItem("mi_rear_pet_cfg_v1", JSON.stringify(cfg)); } catch (_) {}
+        if (!isAppPreview) try { localStorage.setItem("mi_rear_pet_cfg_v1", JSON.stringify(cfg)); } catch (_) {}
         applyConfig();
       };
 
@@ -1562,7 +1576,7 @@
         stage.style.left = `${cfg.safeLeft}%`;
         document.documentElement.style.setProperty("--safe-left", `${cfg.safeLeft}%`);
         document.documentElement.style.setProperty("--brightness", String(cfg.brightness));
-        cameraOverlay.classList.toggle("hidden-cutout", !cfg.showCutout);
+        cameraOverlay.classList.toggle("hidden-cutout", !isAppPreview && !cfg.showCutout);
 
         // Sync desktop UI
         const dSafe = document.getElementById("deskSafeLeft");
@@ -2029,7 +2043,7 @@
         pressCanvasX = pt.x;
         pressCanvasY = pt.y;
         requestWakeLock();
-        if (!isPreview) {
+        if (!isPreview && !isAppPreview) {
           clearPressHold();
           pressStartAt = performance.now();
           pressTimer = setTimeout(() => {
@@ -3229,7 +3243,7 @@
 
       // ================= PHONE SETTINGS MODAL EVENTS =================
       const modal = document.getElementById("settingsModal");
-      function openSettingsModal() { modal.classList.add("open"); }
+      function openSettingsModal() { if (!isAppPreview) modal.classList.add("open"); }
       function closeSettingsModal() { modal.classList.remove("open"); }
 
       document.getElementById("closeModalBtn").addEventListener("click", closeSettingsModal);

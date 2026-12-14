@@ -333,7 +333,7 @@ public class RearPetActivity extends Activity {
             act.runOnUiThread(() -> {
                 if (!act.isFinishing() && !act.isDestroyed() && act.webView != null) {
                     act.webView.evaluateJavascript(
-                            "window.__applyAppConfig && window.__applyAppConfig(JSON.parse(AndroidPetBridge.getConfigJson() || '{}'))",
+                            Appearance.APPLY_CONFIG,
                             null);
                 }
             });

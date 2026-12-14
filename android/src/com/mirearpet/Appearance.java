@@ -5,6 +5,11 @@ import android.content.SharedPreferences;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.view.Gravity;
+import android.webkit.JavascriptInterface;
+import android.webkit.WebResourceRequest;
+import android.webkit.WebSettings;
+import android.webkit.WebView;
+import android.webkit.WebViewClient;
 import android.widget.*;
 import org.json.JSONObject;
 
@@ -18,6 +23,12 @@ final class Appearance extends LinearLayout {
     private final SharedPreferences prefs;
     private final SeekBar size, light, left;
     private final Switch clock;
+    static final String APPLY_CONFIG =
+            "window.__applyAppConfig && window.__applyAppConfig(JSON.parse(AndroidPetBridge.getConfigJson() || '{}'))";
+    private static final String PREVIEW_URL = "file:///android_asset/preview_pet.html?app_preview=1";
+    private final FrameLayout previewFrame;
+    private WebView preview;
+    private boolean previewReady;
     private boolean syncing;
     private final Runnable push = RearPetActivity::applyConfigLive;
     private final SharedPreferences.OnSharedPreferenceChangeListener listener = (p, key) -> {
@@ -42,6 +53,22 @@ final class Appearance extends LinearLayout {
         reset.setTextColor(COLORS[5]);
         reset.setPadding(dp(8), dp(12), 0, dp(12));
         header.addView(reset);
+        TextView caption = label("实时预览（含双摄位置参考）");
+        caption.setTextSize(12);
+        caption.setTextColor(0xff99a6b8);
+        caption.setPadding(0, 0, 0, dp(6));
+        addView(caption);
+        previewFrame = new FrameLayout(c) {
+            @Override protected void onMeasure(int widthSpec, int heightSpec) {
+                // Match the 976 x 596 device frame used by the HTML camera overlay.
+                int height = Math.round(MeasureSpec.getSize(widthSpec) * 596f / 976f);
+                super.onMeasure(widthSpec, MeasureSpec.makeMeasureSpec(height, MeasureSpec.EXACTLY));
+            }
+        };
+        previewFrame.setBackground(box(0xff000000, 0xff303744));
+        previewFrame.setClipToOutline(true);
+        previewFrame.setPadding(dp(1), dp(1), dp(1), dp(1));
+        addView(previewFrame, new LayoutParams(-1, -2));
         LinearLayout palette = row();
         if (ONLINE) chip(palette, 5);
         for (int i = 0; i < 5; i++) chip(palette, i);
@@ -57,6 +84,68 @@ final class Appearance extends LinearLayout {
         });
         addView(clock);
         reset.setOnClickListener(v -> save(null, null, false));
+    }
+
+    private final class PreviewBridge {
+        @JavascriptInterface public String getConfigJson() {
+            return read(prefs).toString();
+        }
+    }
+
+    @SuppressWarnings("deprecation")
+    void startPreview() {
+        if (preview != null) return;
+        preview = new WebView(getContext()) {
+            @Override public void requestDisallowInterceptTouchEvent(boolean disallow) {
+                // Keep taps local but let the enclosing ScrollView take vertical drags.
+                super.requestDisallowInterceptTouchEvent(false);
+            }
+        };
+        preview.setBackgroundColor(0xff000000);
+        preview.setHorizontalScrollBarEnabled(false);
+        preview.setVerticalScrollBarEnabled(false);
+        preview.setOverScrollMode(OVER_SCROLL_NEVER);
+        preview.setOnLongClickListener(v -> true);
+        WebSettings settings = preview.getSettings();
+        settings.setAllowFileAccess(false);
+        settings.setAllowFileAccessFromFileURLs(false);
+        settings.setAllowUniversalAccessFromFileURLs(false);
+        settings.setAllowContentAccess(false);
+        settings.setBlockNetworkLoads(true);
+        settings.setSupportZoom(false);
+        settings.setBuiltInZoomControls(false);
+        settings.setJavaScriptEnabled(true);
+        preview.addJavascriptInterface(new PreviewBridge(), "AndroidPetBridge");
+        preview.setWebViewClient(new WebViewClient() {
+            @Override public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
+                return !PREVIEW_URL.equals(request.getUrl().toString());
+            }
+
+            @Override public void onPageFinished(WebView view, String url) {
+                if (view != preview || !PREVIEW_URL.equals(url)) return;
+                previewReady = true;
+                // Read the latest preferences again to include changes during load.
+                syncPreview();
+            }
+        });
+        previewFrame.addView(preview, new FrameLayout.LayoutParams(-1, -1));
+        preview.loadUrl(PREVIEW_URL);
+    }
+
+    private void syncPreview() {
+        if (previewReady && preview != null) preview.evaluateJavascript(APPLY_CONFIG, null);
+    }
+
+    void stopPreview() {
+        if (preview == null) return;
+        previewReady = false;
+        preview.stopLoading();
+        preview.onPause();
+        previewFrame.removeView(preview);
+        preview.removeJavascriptInterface("AndroidPetBridge");
+        preview.loadUrl("about:blank");
+        preview.destroy();
+        preview = null;
     }
 
     private int dp(int n) { return Math.round(n * getResources().getDisplayMetrics().density); }
@@ -171,6 +260,7 @@ final class Appearance extends LinearLayout {
     }
 
     private void refresh() {
+        syncPreview();
         JSONObject cfg = read(prefs);
         syncing = true;
         size.setProgress((int) Math.round(cfg.optDouble("eyeScale", 1) * 100) - 65);

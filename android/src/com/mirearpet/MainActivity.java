@@ -236,8 +236,23 @@ public class MainActivity extends Activity
         super.onPause();
     }
 
+    private Appearance appearance;
+
+    @Override
+    protected void onStart() {
+        super.onStart();
+        if (!isFinishing() && !isDestroyed() && appearance != null) appearance.startPreview();
+    }
+
+    @Override
+    protected void onStop() {
+        if (appearance != null) appearance.stopPreview();
+        super.onStop();
+    }
+
     @Override
     protected void onDestroy() {
+        if (appearance != null) appearance.stopPreview();
         ShizukuBridge.removeListener(this);
         RearGuardService.removeStateListener(this);
         DiagLog.removeListener(this);
@@ -466,7 +481,8 @@ public class MainActivity extends Activity
         root.addView(buildCheckupCard());
 
         root.addView(buildMainControlCard());
-        root.addView(new Appearance(this, prefs));
+        appearance = new Appearance(this, prefs);
+        root.addView(appearance);
         root.addView(buildPcConnectionSection());
         root.addView(buildAdvancedCard());
 

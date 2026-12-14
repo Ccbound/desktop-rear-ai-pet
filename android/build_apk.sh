@@ -37,8 +37,13 @@ done
 
 echo "[2/6] Compiling & linking Android resources (aapt2)..."
 "$BUILD_TOOLS/aapt2" compile --dir "$SCRIPT_DIR/res" -o "$BUILD_DIR/res.zip"
+PREVIEW_ASSETS="$BUILD_DIR/preview-assets"
+mkdir -p "$PREVIEW_ASSETS"
+trap 'rm -f "$PREVIEW_ASSETS/preview_pet.html"' EXIT
+cp "$SCRIPT_DIR/../web/index.html" "$PREVIEW_ASSETS/preview_pet.html"
 "$BUILD_TOOLS/aapt2" link \
   -o "$BUILD_DIR/unsigned.apk" \
+  -A "$PREVIEW_ASSETS" \
   -I "$ANDROID_JAR" \
   --manifest "$SCRIPT_DIR/AndroidManifest.xml" \
   --java "$GEN_DIR" \

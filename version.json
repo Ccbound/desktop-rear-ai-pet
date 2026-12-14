@@ -1,7 +1,7 @@
 {
-  "version_code": 22,
-  "version_name": "2.1.8",
-  "apk_url": "https://github.com/nzz0991999-ai/xiaomi-rear-ai-pet/releases/download/v2.1.8/MiRearPet.apk",
-  "apk_sha256": "99ac10dc598e3f4624cba38fa50eac37a8cddfb151857a3701fedbec1be108e4",
-  "notes": "新增外观自动与手动切换，可在手机上实时调整桌宠大小、亮度、摄像头避让和待机时钟。支持快捷切换最近 3 个电脑地址。修复状态栏重叠，统一使用深色圆角弹窗，精简反馈入口。"
+  "version_code": 23,
+  "version_name": "2.1.9",
+  "apk_url": "https://github.com/nzz0991999-ai/xiaomi-rear-ai-pet/releases/download/v2.1.9/MiRearPet.apk",
+  "apk_sha256": "d5852f43e8b3ab3a6140d6106aa53d9ce0fa565460d7e641140b82883483973e",
+  "notes": "正面 App 的外观卡片新增实时预览窗，与背屏共用同一页面。断网或未连接电脑时，也能实时预览颜色、自动状态、大小、亮度、双摄避让和待机时钟。切到后台后自动销毁预览窗并释放内存。"
 }

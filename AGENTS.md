@@ -13,10 +13,10 @@
 ---
 
 ## Step 1：获取仓库并检查 Python 环境
-1. 若当前工作目录尚未包含 `server.py`，先克隆仓库到用户常用目录（例如 `~/xiaomi-rear-ai-pet`）：
+1. 若当前工作目录尚未包含 `server.py`，先克隆仓库到用户常用目录（例如 `~/desktop-rear-ai-pet`）：
    ```bash
-   git clone https://github.com/nzz0991999-ai/xiaomi-rear-ai-pet.git
-   cd xiaomi-rear-ai-pet
+   git clone https://github.com/Ccbound/desktop-rear-ai-pet.git
+   cd desktop-rear-ai-pet
    ```
 2. 检查 Python 3：
    ```bash

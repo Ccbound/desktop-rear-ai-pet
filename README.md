@@ -75,7 +75,7 @@
 无论你用的是 **Codex、DeepSeek Harness、Claude Code、Antigravity、WorkBuddy 还是 Cursor**，直接把下面这句话发给你的 AI（仓库内置了专门给 AI 读的 [`AGENTS.md`](./AGENTS.md) 自动化操作手册）：
 
 ```text
-帮我阅读 https://github.com/nzz0991999-ai/xiaomi-rear-ai-pet 里的 AGENTS.md，
+帮我阅读 https://github.com/Ccbound/desktop-rear-ai-pet 里的 AGENTS.md，
 自动帮我在电脑上部署小米妙享背屏 AI 桌宠并一键接入我当前使用的 AI 软件，
 启动本地服务后，再一步一步教我在手机上完成连接和投屏！
 ```
@@ -90,7 +90,7 @@
 
 ## 手动上手 4 步（不想用 AI 自动装也只要 3 分钟）
 
-> **下载方式**：直接前往本仓库右侧 **[Releases](https://github.com/nzz0991999-ai/xiaomi-rear-ai-pet/releases)** 下载打包好的 ZIP 解压，或 `git clone` 本仓库。
+> **下载方式**：直接前往本仓库右侧 **[Releases](https://github.com/Ccbound/desktop-rear-ai-pet/releases)** 下载打包好的 ZIP 解压，或 `git clone` 本仓库。
 
 ### 1. 启动电脑端（macOS / Windows 通用）
 确保电脑装有 Python 3（macOS 自带，Windows 可在微软商店免费安装 Python 3）：

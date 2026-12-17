@@ -8,6 +8,7 @@
 免 Root、免第三方投屏工具（无需 MRSS / Webview Kiosk），把 **小米妙享背屏**（适配小米 17 / 17 Pro / 17 Pro Max / 18 Pro / 18 Pro Max 等所有妙享背屏机型，也支持任意闲置安卓手机 / 平板 / iPad 全屏副屏）改造成一块实时同步电脑 AI 编程助手运行状态的「拟人赛博大眼睛桌宠」。
 
 - **支持主流 AI 编程助手**：**Codex**、**DeepSeek Harness (DSH)**、**Antigravity**、**Claude Code**，以及实验版 **WorkBuddy**、**Cursor** 和通用 Webhook。
+- **Octop 支持（需先导入插件）**：Octop 属于插件导入型接入，需先导入并启用仓库自带的 `plugins/mi-rear-pet-sync`（AI 状态萌宠 · Octop 同步）插件，才能把 Octop Agent 的生命周期状态实时同步到桌宠/背屏。
 - **零依赖跨平台**：电脑端仅需 Python 3 标准库（macOS / Windows 通用）；手机端内置 `60 KB` 专属客户端 + 官方 `Shizuku v13.6.0` 安装包（同 Wi-Fi 秒传免翻墙）。
 - **支持云端自动更新**：后续发新版 Release 后，手机 App 打开会自动提示「✨ 发现新版本 · 点击立即更新」。
 
@@ -101,6 +102,7 @@
 
 ### 2. 一键接入电脑上的 AI 软件
 在控制台 **卡片 1** 找到你正在使用的 AI 工具点 **「一键接入」**（原配置会自动备份，随时可一键卸载还原），然后**完全退出并重启一次该 AI 软件**生效。
+- **Octop 用户注意**：Octop 不是自动 Hook 接入，而是**插件导入型**——必须先导入仓库自带的 `plugins/mi-rear-pet-sync`（AI 状态萌宠 · Octop 同步）插件并启用，桌宠/背屏才能收到 Octop 的工作状态；未导入插件时检测到 Octop 也不会同步。导入后重启 Octop 生效。
 - **Codex 用户额外一步**：新版 Codex 默认会拦截未信任的外部 Hook。完全重启 Codex 后，进入 **Codex 设置 → Hooks**（或在终端 Codex 输入 `/hooks`），把所有 **`Mi Rear AI Pet status`** 钩子点一遍信任即可开始实时同步（控制台卡片 1 也会自动检测并显示「待信任」提醒）。
 
 ### 3. 手机扫码安装 App

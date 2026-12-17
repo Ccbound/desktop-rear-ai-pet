@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Xiaomi 17 Pro Max Rear Screen AI Pet — Standalone Cross-Platform Local Server.
+"""AI Status Pet — Standalone Cross-Platform Local Server.
 
 Works out-of-the-box on macOS, Windows, and Linux with ZERO external dependencies
 (Python 3.9+ standard library only):
@@ -13,24 +13,18 @@ Works out-of-the-box on macOS, Windows, and Linux with ZERO external dependencie
 """
 
 import argparse
-import errno
-import hashlib
 import json
 import mimetypes
 import os
 import platform
 import queue
 import re
-import secrets
 import socket
-import struct
 import subprocess
 import sys
 import threading
 import time
-import urllib.request
 import uuid
-import zipfile
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -40,131 +34,148 @@ from urllib.parse import parse_qs, urlparse
 import hook_manager
 import qrcode_svg
 
-ROOT_DIR = Path(__file__).resolve().parent
+# pythonw.exe（无控制台）下 sys.stdout/stderr 为 None，print 会抛异常导致服务退出。
+# 用空流兜底，保证脚本在任何解释器下都能安全运行。
+class _NullStream:
+    def write(self, *args, **kwargs):
+        return 0
+    def flush(self):
+        pass
+    def isatty(self):
+        return False
+    def fileno(self):
+        raise OSError("no fileno")
+
+if sys.stdout is None:
+    sys.stdout = _NullStream()
+if sys.stderr is None:
+    sys.stderr = _NullStream()
+
+
+def _resource_root() -> Path:
+    """打包后资源在 exe 同级目录；源码运行时用脚本目录。"""
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parent
+
+
+ROOT_DIR = _resource_root()
 WEB_DIR = ROOT_DIR / "web"
+
+
+def resolve_static(rel: str) -> Optional[Path]:
+    """把 URL 相对路径解析成磁盘文件：先查 web/，再回落工程根的 assets/。
+
+    网页以前在 web/assets 下另存了一整份素材拷贝（93 个文件与 assets/ 逐字节
+    相同，纯属重复）。两份同步一旦漏掉一处，就会出现「网页上还是旧图、桌宠
+    已经是新图」这种极难查的偏差 —— 之前耳朵/尾巴那几轮排查就被它坑过。
+    现在素材只在 assets/ 存一份，/assets/* 由这里回落过去，包体也少 29 MB。
+
+    两个根都做了目录穿越校验：解析后的路径必须仍在根目录之内。
+    """
+    cands = [(WEB_DIR, rel)]
+    if rel.startswith("assets/"):
+        cands.append((ROOT_DIR / "assets", rel[len("assets/"):]))
+    for base, sub in cands:
+        try:
+            root = base.resolve()
+            cand = (base / sub).resolve()
+        except OSError:
+            continue
+        if str(cand).startswith(str(root) + os.sep) and cand.is_file():
+            return cand
+    return None
 APK_PATH = ROOT_DIR / "android" / "dist" / "MiRearPet.apk"
 SHIZUKU_APK_PATH = ROOT_DIR / "android" / "dist" / "Shizuku.apk"
+APK_MANIFEST_PATH = ROOT_DIR / "android" / "AndroidManifest.xml"
 DISCOVERY_PORT = 8766
-CLIENT_LOG_MAX_BYTES = 512 * 1024
-CLIENT_LOG_KEEP_BYTES = 256 * 1024
-HTTP_SOCKET_TIMEOUT_SEC = 10.0
-MAX_CONCURRENT_CONNS = 64
-MAX_SSE_SUBSCRIBERS = 24
-_CLIENT_LOG_LOCK = threading.Lock()
-_APK_META_LOCK = threading.Lock()
-_APK_META_CACHE: Dict[str, Any] = {"sig": None, "meta": (0, "0.0.0", "")}
+# 双击桌宠启动目标配置：桌面端与服务端同机读取，走用户目录避免部署覆盖个人设置
+LAUNCH_CONFIG_PATH = (
+    Path.home() / ".local" / "state" / "mi-rear-pet" / "launch_config.json"
+)
+# 桌面皮肤配置：与桌宠 octopet_desktop.pyw 的 CFG 同路径（脚本同级目录），
+# 控制台切换皮肤时写这里，桌宠轮询热加载。
+PET_CFG_PATH = ROOT_DIR / "octopet_desktop.cfg"
+VALID_SKINS = ("default", "cat")
+LAUNCH_PROVIDERS = (
+    "codex", "dsh", "antigravity", "claude", "workbuddy", "cursor",
+    "gemini", "custom", "octop",
+)
+# 配置页只需一个「默认软件」下拉；其余按桌宠当前展示的 AI 自动打开
+LAUNCH_APPS = (
+    "octop", "workbuddy", "cursor", "claude", "codex",
+    "dsh", "antigravity", "gemini",
+)
+# 静默收敛阈值（秒）：AI 工具真正在跑的时候，每次工具调用都会打 hook 刷新
+# last_event_at。关键：AI 思考/等模型响应时工具调用间隔常达 30~70s，旧值
+# 22s 会把正常运行的任务误判为停摆 → 网页/安卓端过早收敛、桌面端过早趴睡。
+# 必须对running 会话的 TTL(90s) 对齐，故改为 90s；与桌宠
+# octopet_desktop.pyw 的 SILENCE_CONVERGE_AFTER 保持一致，避免两边一先一后。
+SILENT_AFTER = 90.0
 
 
-def _parse_axml_manifest_version(raw: bytes) -> Tuple[int, str]:
-    """Parse versionCode & versionName from Android binary XML (AXML) inside an APK."""
-    vc, vn = 0, "0.0.0"
-    if len(raw) < 8 or struct.unpack_from("<H", raw, 0)[0] != 0x0003:
+def _default_launch_config() -> Dict[str, Any]:
+    return {
+        "version": 2,
+        "default_app": "",
+        "default": "",
+        "providers": {k: "" for k in LAUNCH_PROVIDERS},
+    }
+
+
+def load_launch_config() -> Dict[str, Any]:
+    """读取双击启动配置；文件缺失或损坏时返回空配置（向后兼容）。"""
+    cfg = _default_launch_config()
+    try:
+        if LAUNCH_CONFIG_PATH.is_file():
+            raw = json.loads(LAUNCH_CONFIG_PATH.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                cfg["default_app"] = str(raw.get("default_app") or "").strip()
+                cfg["default"] = str(raw.get("default") or "").strip()
+                provs = raw.get("providers")
+                if isinstance(provs, dict):
+                    for k in LAUNCH_PROVIDERS:
+                        cfg["providers"][k] = str(provs.get(k) or "").strip()
+    except (OSError, ValueError):
+        pass
+    return cfg
+
+
+def save_launch_config(body: Dict[str, Any]) -> Dict[str, Any]:
+    """保存双击启动配置（只接受白名单键与字符串值）。"""
+    cfg = load_launch_config()
+    if "default_app" in body:
+        app = str(body.get("default_app") or "").strip().lower()
+        cfg["default_app"] = app if app in LAUNCH_APPS else ""
+    if "default" in body:
+        cfg["default"] = str(body.get("default") or "").strip()[:2048]
+    provs = body.get("providers")
+    if isinstance(provs, dict):
+        for k in LAUNCH_PROVIDERS:
+            if k in provs:
+                cfg["providers"][k] = str(provs.get(k) or "").strip()[:2048]
+    try:
+        LAUNCH_CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
+        LAUNCH_CONFIG_PATH.write_text(
+            json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+        return {"ok": True, "config": cfg}
+    except OSError as exc:
+        return {"ok": False, "error": f"保存失败: {exc}"}
+
+
+
+
+def _read_apk_manifest_version() -> Tuple[int, str]:
+    try:
+        text = APK_MANIFEST_PATH.read_text(encoding="utf-8")
+        vc_m = re.search(r'android:versionCode="(\d+)"', text)
+        vn_m = re.search(r'android:versionName="([^"]+)"', text)
+        vc = int(vc_m.group(1)) if vc_m else 0
+        vn = vn_m.group(1) if vn_m else "0.0.0"
         return vc, vn
-    strings: List[str] = []
-    pos = 8
-    while pos + 8 <= len(raw):
-        ctype, hlen, clen = struct.unpack_from("<HHI", raw, pos)
-        if clen < 8 or pos + clen > len(raw):
-            break
-        if ctype == 0x0001 and pos + 28 <= len(raw):  # RES_STRING_POOL_TYPE
-            scount, _, flags, soff, _ = struct.unpack_from("<IIIII", raw, pos + 8)
-            is_utf8 = bool(flags & (1 << 8))
-            offsets_base = pos + hlen
-            data_base = pos + soff
-            for i in range(scount):
-                if offsets_base + (i + 1) * 4 > pos + clen:
-                    break
-                o = struct.unpack_from("<I", raw, offsets_base + i * 4)[0]
-                p = data_base + o
-                if p >= pos + clen:
-                    strings.append("")
-                    continue
-                if is_utf8:
-                    b0 = raw[p]
-                    p += 2 if (b0 & 0x80) else 1
-                    if p >= pos + clen:
-                        strings.append("")
-                        continue
-                    b1 = raw[p]
-                    if b1 & 0x80:
-                        if p + 1 >= pos + clen:
-                            strings.append("")
-                            continue
-                        blen = ((b1 & 0x7F) << 8) | raw[p + 1]
-                        p += 2
-                    else:
-                        blen = b1
-                        p += 1
-                    strings.append(raw[p : p + blen].decode("utf-8", errors="replace"))
-                else:
-                    if p + 2 > pos + clen:
-                        strings.append("")
-                        continue
-                    u0 = struct.unpack_from("<H", raw, p)[0]
-                    if u0 & 0x8000:
-                        if p + 4 > pos + clen:
-                            strings.append("")
-                            continue
-                        u1 = struct.unpack_from("<H", raw, p + 2)[0]
-                        ulen = ((u0 & 0x7FFF) << 16) | u1
-                        p += 4
-                    else:
-                        ulen = u0
-                        p += 2
-                    strings.append(raw[p : p + ulen * 2].decode("utf-16le", errors="replace"))
-        elif ctype == 0x0102 and pos + 30 <= len(raw):  # RES_XML_START_ELEMENT_TYPE
-            name_idx = struct.unpack_from("<i", raw, pos + 20)[0]
-            attr_start, attr_size, attr_count = struct.unpack_from("<HHH", raw, pos + 24)
-            el_name = strings[name_idx] if 0 <= name_idx < len(strings) else ""
-            if el_name == "manifest" and attr_size >= 20:
-                base = pos + hlen + attr_start
-                for i in range(attr_count):
-                    ap = base + i * attr_size
-                    if ap + 20 > pos + clen:
-                        break
-                    _, aname_idx, raw_val_idx, _, _, val_type, val_data = struct.unpack_from("<iiiHBBi", raw, ap)
-                    aname = strings[aname_idx] if 0 <= aname_idx < len(strings) else ""
-                    if aname == "versionCode" and val_type in (0x10, 0x11):
-                        vc = int(val_data)
-                    elif aname == "versionName":
-                        if 0 <= raw_val_idx < len(strings):
-                            vn = strings[raw_val_idx]
-                        elif val_type == 0x03 and 0 <= val_data < len(strings):
-                            vn = strings[val_data]
-                break
-        pos += clen
-    return vc, vn
-
-
-def _read_apk_dist_metadata() -> Tuple[int, str, str]:
-    """Read real (versionCode, versionName, sha256) directly from android/dist/MiRearPet.apk."""
-    if not APK_PATH.is_file():
-        return 0, "0.0.0", ""
-    try:
-        st = APK_PATH.stat()
-        sig = (st.st_mtime_ns, st.st_size)
     except OSError:
-        return 0, "0.0.0", ""
-
-    with _APK_META_LOCK:
-        if _APK_META_CACHE.get("sig") == sig:
-            return _APK_META_CACHE["meta"]
-
-    try:
-        data = APK_PATH.read_bytes()
-        sha256 = hashlib.sha256(data).hexdigest()
-        vc, vn = 0, "0.0.0"
-        with zipfile.ZipFile(APK_PATH, "r") as zf:
-            manifest_raw = zf.read("AndroidManifest.xml")
-            vc, vn = _parse_axml_manifest_version(manifest_raw)
-        meta = (vc, vn, sha256)
-    except Exception:
-        meta = (0, "0.0.0", "")
-
-    with _APK_META_LOCK:
-        _APK_META_CACHE["sig"] = sig
-        _APK_META_CACHE["meta"] = meta
-    return meta
+        return 0, "0.0.0"
 
 PROVIDERS = ("codex", "dsh", "antigravity", "claude", "workbuddy", "cursor", "gemini", "custom")
 PRIORITY = {
@@ -274,38 +285,22 @@ class UniversalStatusHub:
         self._completion_epoch = uuid.uuid4().hex
         self._completion_seq = 0
         self._completions: List[Dict[str, Any]] = []
-        self._turn_meta: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
+        self._notifications: List[Dict[str, Any]] = []
+        self._notification_ids: Set[str] = set()
         self._agy_ax_waiting = False
         self._agy_ax_next_check = 0.0
         self._agy_ax_backoff_until = 0.0
         self._last_payload_str = ""
-        with self._lock:
-            self._current = self._build_snapshot_locked()
-            self._last_payload_str = self._snapshot_key(self._current)
+        self._last_event_at = 0.0
+        self._current = self._build_snapshot()
         self._stop_event = threading.Event()
-        self._wake_event = threading.Event()
         self._thread = threading.Thread(target=self._watch_loop, daemon=True)
 
     def start(self) -> None:
         self._thread.start()
 
-    def is_stopped(self) -> bool:
-        return self._stop_event.is_set()
-
     def stop(self) -> None:
         self._stop_event.set()
-        self._wake_event.set()
-        with self._lock:
-            subs = list(self._subscribers.keys())
-        for q in subs:
-            try:
-                q.put_nowait(None)
-            except queue.Full:
-                try:
-                    q.get_nowait()
-                    q.put_nowait(None)
-                except queue.Empty:
-                    pass
 
     def accept_event(self, body: Dict[str, Any]) -> Dict[str, Any]:
         """Accept a lifecycle event from POST /api/event or POST /api/test."""
@@ -321,33 +316,29 @@ class UniversalStatusHub:
         turn = str(body.get("turn") or "")[:48]
         event_name = str(body.get("event") or state)[:48]
         is_completion = bool(body.get("completion", False)) or state == "completed_unread"
-        raw_seq = body.get("seq")
-        seq: Optional[int] = raw_seq if isinstance(raw_seq, int) and not isinstance(raw_seq, bool) else None
 
         with self._lock:
+            self._last_event_at = now
             key = (provider, session)
-            turn_key = (provider, session, turn) if turn else None
-            meta = self._turn_meta.get(turn_key) if turn_key is not None else None
-
-            if meta is not None:
-                # Reject out-of-order older sequence numbers within the same turn
-                if seq is not None and meta.get("max_seq") is not None and seq < meta["max_seq"]:
-                    return {"ok": True, "provider": provider, "state": state, "ignored": "stale_seq"}
-                # Reject late in-flight active states after this turn already completed
-                if meta.get("completed") and not is_completion and state in ("running", "waiting_user"):
-                    return {"ok": True, "provider": provider, "state": state, "ignored": "already_completed"}
-
-            if turn_key is not None:
-                if meta is None:
-                    meta = {"max_seq": seq, "completed": False, "at": now}
-                    self._turn_meta[turn_key] = meta
-                else:
-                    if seq is not None and (meta.get("max_seq") is None or seq > meta["max_seq"]):
-                        meta["max_seq"] = seq
-                    meta["at"] = now
-
-            already_completed = bool(meta and meta.get("completed"))
-
+            # An approval prompt and real activity are mutually exclusive: once
+            # a tool/model event arrives, the HITL pause is already over.
+            # waiting_user has the highest priority (4) and a 300s TTL, so if
+            # the pause event and the resumed events land on different session
+            # keys it would otherwise mask running/completed for five minutes.
+            # This is provider-agnostic (Octop, WorkBuddy, ACP agents alike).
+            if state in ("running", "failed", "completed_unread"):
+                for stale in [k for k, v in self._sessions.items()
+                              if k[0] == provider and v.get("state") == "waiting_user"]:
+                    self._sessions.pop(stale, None)
+            # A completion marks the end of a turn for this provider. Drop any
+            # lingering sessions (e.g. a "running" left behind by a late tool
+            # event) so the completed state is not masked at aggregation time:
+            # providers[] takes the MAX priority across sessions, and running(3)
+            # would otherwise permanently shadow completed_unread(1).
+            if is_completion:
+                for stale in [k for k in self._sessions if k[0] == provider]:
+                    self._sessions.pop(stale, None)
+            old = self._sessions.get(key)
             self._sessions[key] = {
                 "provider": provider,
                 "state": state,
@@ -355,18 +346,24 @@ class UniversalStatusHub:
                 "turn": turn,
                 "event": event_name,
             }
-            if is_completion and not already_completed:
-                self._completion_seq += 1
-                self._completions.append(
-                    {
-                        "provider": provider,
-                        "sequence": self._completion_seq,
-                        "at": now,
-                    }
-                )
-                self._completions = self._completions[-64:]
-                if meta is not None:
-                    meta["completed"] = True
+            # 控制台联调推的状态带 25 秒锁定：这段时间内优先于同 provider 的真实事件。
+            # 不加锁的话，被测 agent 自己的心跳/工具事件会立刻把联调状态顶掉，
+            # 表现就是「点了联调按钮，界面一闪又回去了」。
+            if session == "console-test":
+                self._sessions[key]["pinned_until"] = now + 25.0
+            if is_completion:
+                old_turn = old.get("completed_turn") if old else None
+                if not turn or turn != old_turn:
+                    self._completion_seq += 1
+                    self._completions.append(
+                        {
+                            "provider": provider,
+                            "sequence": self._completion_seq,
+                            "at": now,
+                        }
+                    )
+                    self._completions = self._completions[-64:]
+                    self._sessions[key]["completed_turn"] = turn or str(self._completion_seq)
 
             self._recent_events.insert(
                 0,
@@ -378,9 +375,8 @@ class UniversalStatusHub:
                 },
             )
             self._recent_events = self._recent_events[:12]
-            self._refresh_and_broadcast_locked()
 
-        self._wake_event.set()
+        self._refresh_and_broadcast()
         return {"ok": True, "provider": provider, "state": state}
 
     def acknowledge_all(self) -> None:
@@ -388,111 +384,232 @@ class UniversalStatusHub:
             for item in self._sessions.values():
                 if item.get("state") in ("completed_unread", "failed"):
                     item["state"] = "idle"
-            self._refresh_and_broadcast_locked()
-        self._wake_event.set()
+        self._refresh_and_broadcast()
 
     def clear_test_sessions(self) -> None:
         with self._lock:
             self._sessions = {k: v for k, v in self._sessions.items() if k[1] != "console-test"}
-            self._refresh_and_broadcast_locked()
-        self._wake_event.set()
+        self._refresh_and_broadcast()
 
-    def _build_snapshot_locked(self) -> Dict[str, Any]:
-        """Caller MUST hold self._lock."""
+    def reset_provider(self, provider: str) -> None:
+        """清掉某个 provider 的全部会话，包括真实会话（联调专用）。
+
+        联调推送走 console-test 会话，但同一个 provider 下往往还挂着真实会话。
+        快照按 provider 取最高优先级，真实会话的 running(3) 会压掉测试的
+        failed(2) / completed_unread(1)，表现就是「点了联调按钮，界面毫无反应」。
+        所以联调期间要让测试状态独占该 provider；下一次真实事件到来会自动恢复。
+        """
+        with self._lock:
+            self._sessions = {k: v for k, v in self._sessions.items() if k[0] != provider}
+        self._refresh_and_broadcast()
+
+    def add_notification(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        """Queue a reminder bubble for the desktop pet.
+
+        Accepts: title, body, source, url, ttl, id. Duplicate ids are ignored
+        while still active, so a re-run automation cannot spam the screen.
+        """
+        title = str(body.get("title") or "提醒").strip()[:80] or "提醒"
+        text = str(body.get("body") or body.get("message") or "").strip()[:400]
+        if not text:
+            return {"ok": False, "error": "Missing body"}
+        source = str(body.get("source") or "AI").strip()[:40] or "AI"
+        url = str(body.get("url") or "").strip()[:500]
+        nid = str(body.get("id") or "").strip()[:80]
+        try:
+            ttl = float(body.get("ttl", 300))
+        except (TypeError, ValueError):
+            ttl = 300.0
+        ttl = max(30.0, min(3600.0, ttl))
+        now = time.time()
+        with self._lock:
+            if nid and nid in self._notification_ids:
+                return {"ok": True, "duplicate": True, "id": nid}
+            if not nid:
+                nid = uuid.uuid4().hex[:12]
+            while nid in self._notification_ids:
+                nid = uuid.uuid4().hex[:12]
+            self._notification_ids.add(nid)
+            self._notifications.insert(0, {
+                "id": nid,
+                "title": title,
+                "body": text,
+                "source": source,
+                "url": url,
+                "at": now,
+                "expires_at": now + ttl,
+            })
+            self._notifications = self._notifications[:16]
+        self._refresh_and_broadcast()
+        return {"ok": True, "id": nid}
+
+    def acknowledge_notifications(self, ids: Optional[List[str]] = None,
+                                  all_items: bool = False) -> Dict[str, Any]:
+        """Mark queued reminders as seen so they do not reappear on next poll."""
+        with self._lock:
+            if all_items or not ids:
+                removed = len(self._notifications)
+                self._notifications = []
+                self._notification_ids = set()
+            else:
+                wanted = set(str(v) for v in ids)
+                before = len(self._notifications)
+                self._notifications = [
+                    n for n in self._notifications if n.get("id") not in wanted
+                ]
+                for nid in wanted:
+                    self._notification_ids.discard(nid)
+                removed = before - len(self._notifications)
+        self._refresh_and_broadcast()
+        return {"ok": True, "removed": removed}
+
+    def get_notifications(self) -> List[Dict[str, Any]]:
+        now = time.time()
+        with self._lock:
+            alive = [n for n in self._notifications if float(n.get("expires_at", 0)) > now]
+            if len(alive) != len(self._notifications):
+                self._notifications = alive
+                self._notification_ids = {str(n.get("id")) for n in alive}
+            return [dict(n) for n in alive]
+
+    def _build_snapshot(self) -> Dict[str, Any]:
         now = time.time()
 
-        # Auto-decay stale sessions so crashes never leave rear screen stuck
-        alive_sessions: Dict[Tuple[str, str], Dict[str, Any]] = {}
-        for key, item in self._sessions.items():
-            age = now - float(item.get("at", 0))
-            st = item.get("state", "idle")
-            ttl = 600.0 if st in ("running", "waiting_user") else 300.0
-            if age < ttl and st != "idle":
-                alive_sessions[key] = item
-        self._sessions = alive_sessions
+        with self._lock:
+            # Auto-decay stale sessions so crashes never leave rear screen stuck
+            alive_sessions: Dict[Tuple[str, str], Dict[str, Any]] = {}
+            for key, item in self._sessions.items():
+                age = now - float(item.get("at", 0))
+                st = item.get("state", "idle")
+                # running auto-decays quickly: WorkBuddy heartbeats every few
+                # seconds while active, so a 90s TTL never drops a live agent,
+                # but guarantees a crashed/interrupted run shows idle instead
+                # of being stuck on "running" forever.
+                # failed stays visible 180s so errors are not missed;
+                # completed_unread decays to idle after only 30s.
+                if st == "running":
+                    ttl = 90.0
+                elif st == "waiting_user":
+                    ttl = 300.0
+                elif st == "failed":
+                    ttl = 180.0
+                else:
+                    ttl = 30.0
+                if age < ttl and st != "idle":
+                    alive_sessions[key] = item
+            self._sessions = alive_sessions
 
-        # Prune completions older than 30s and turn dedup metadata older than 180s
-        self._completions = [
-            c for c in self._completions if now >= float(c.get("at", 0)) and float(c.get("at", 0)) + 30.0 >= now
-        ]
-        self._turn_meta = {
-            k: v for k, v in self._turn_meta.items() if now - float(v.get("at", 0)) < 180.0
-        }
+            # Prune completions older than 30s
+            self._completions = [
+                c for c in self._completions if now >= float(c.get("at", 0)) and float(c.get("at", 0)) + 30.0 >= now
+            ]
 
-        providers: Dict[str, str] = {p: "idle" for p in PROVIDERS}
-        for item in self._sessions.values():
-            p = item["provider"]
-            st = item["state"]
-            if PRIORITY.get(st, 0) > PRIORITY.get(providers[p], 0):
+            alive_notifications = [
+                n for n in self._notifications
+                if float(n.get("expires_at", 0)) > now
+            ]
+            if len(alive_notifications) != len(self._notifications):
+                self._notifications = alive_notifications
+                self._notification_ids = {str(n.get("id")) for n in alive_notifications}
+
+            providers: Dict[str, str] = {p: "idle" for p in PROVIDERS}
+            pins: Dict[str, Tuple[float, str]] = {}
+            for item in self._sessions.values():
+                p = item["provider"]
+                st = item["state"]
+                if PRIORITY.get(st, 0) > PRIORITY.get(providers[p], 0):
+                    providers[p] = st
+                until = float(item.get("pinned_until") or 0)
+                if until > now and (p not in pins or until > pins[p][0]):
+                    pins[p] = (until, st)
+            # 联调锁定优先：让控制台推的测试状态在 25 秒内盖过该 provider 的真实状态
+            for p, (_, st) in pins.items():
                 providers[p] = st
 
-        if self._agy_ax_waiting and providers.get("antigravity") == "running":
-            providers["antigravity"] = "waiting_user"
+            if self._agy_ax_waiting and providers.get("antigravity") == "running":
+                providers["antigravity"] = "waiting_user"
 
-        combined = max(providers.values(), key=PRIORITY.get)
-        phone_count = sum(1 for role in self._subscribers.values() if role == "phone")
-        total_clients = len(self._subscribers)
+            combined = max(providers.values(), key=PRIORITY.get)
 
-        return {
-            "hub_online": True,
-            "stale": False,
-            "providers": providers,
-            "combined": combined,
-            "completion_epoch": self._completion_epoch,
-            "completions": list(self._completions[-16:]),
-            "connected_phones": phone_count,
-            "connected_clients": total_clients,
-            "server_time": now,
-        }
+            # 静默收敛：running 的 TTL 是 90s，会把「其实早就停下」的任务继续挂成
+            # running。桌面端靠自己的 last_event_at 判据 22 秒就趴睡了，网页端却要
+            # 等服务端 TTL 掉到 idle 再多等 22 秒（≈112 秒），两边观感完全对不上。
+            # 这里把桌面端那条判据做进快照，网页/安卓端直接消费，不必各自实现
+            # —— 也避免客户端自己用 server_time 推算时被「只在状态变化才推送」骗到。
+            silent = False
+            if self._last_event_at > 0 and (now - self._last_event_at) > SILENT_AFTER:
+                active_states = [v for v in providers.values() if v != "idle"]
+                silent = bool(active_states) and all(v == "running" for v in active_states)
+
+            phone_count = sum(1 for role in self._subscribers.values() if role == "phone")
+            total_clients = len(self._subscribers)
+
+            return {
+                "hub_online": True,
+                "stale": False,
+                "providers": providers,
+                "combined": combined,
+                "silent": silent,
+                # 静默时长（秒）：客户端用它把「困倦计时」回拨到最后一次事件的时刻，
+                # 否则静默收敛的那一刻才刚把 idleStart 归零，还要再白等 22 秒。
+                "silent_for": round(now - self._last_event_at, 1) if silent else 0.0,
+                "completion_epoch": self._completion_epoch,
+                "completions": list(self._completions[-16:]),
+                "notifications": [dict(n) for n in self._notifications],
+                "connected_phones": phone_count,
+                "connected_clients": total_clients,
+                "server_time": now,
+                "last_event_at": self._last_event_at,
+            }
 
     def _snapshot_key(self, snap: Dict[str, Any]) -> str:
         seqs = [(c.get("provider"), c.get("sequence")) for c in snap.get("completions", [])]
+        notif_ids = [n.get("id") for n in snap.get("notifications", [])]
         key_obj = {
             "providers": snap["providers"],
             "combined": snap["combined"],
+            # silent 必须进 key：静默收敛的那个瞬间 providers 还没变（要等 90s TTL），
+            # 只有 silent 从 False 翻成 True。不带上它就永远不广播，客户端只能干等 TTL。
+            "silent": snap.get("silent", False),
             "completion_epoch": snap.get("completion_epoch", ""),
             "completion_seqs": seqs,
+            "notification_ids": notif_ids,
             "connected_phones": snap.get("connected_phones", 0),
-            "connected_clients": snap.get("connected_clients", 0),
         }
         return json.dumps(key_obj, sort_keys=True)
 
     def _refresh_and_broadcast(self) -> None:
-        with self._lock:
-            self._refresh_and_broadcast_locked()
-
-    def _refresh_and_broadcast_locked(self) -> Dict[str, Any]:
-        """Atomically rebuild snapshot, update state, and enqueue SSE broadcast in strict FIFO order.
-        Caller MUST hold self._lock."""
-        snap = self._build_snapshot_locked()
+        snap = self._build_snapshot()
         key = self._snapshot_key(snap)
-        self._current = snap
-        if key != self._last_payload_str:
-            self._last_payload_str = key
-            self._broadcast_locked(snap)
-        return snap
+        changed = False
+        with self._lock:
+            self._current = snap
+            if key != self._last_payload_str:
+                self._last_payload_str = key
+                changed = True
+        if changed:
+            self._broadcast(snap)
 
     def _poll_antigravity_permission_ui(self) -> None:
         """macOS-only lightweight Accessibility check while Antigravity is running.
         Detects native permission/question cards (e.g. Allow...? / Yes, allow this time /
         Skip + Submit / Waiting for user input.) without reading text inputs or storing text.
-        Only runs when at least one display client is connected; gracefully no-ops otherwise."""
+        Gracefully no-ops if Accessibility permission is not granted or on non-macOS."""
         if platform.system() != "Darwin":
             return
         now = time.time()
+        if now < self._agy_ax_backoff_until or now < self._agy_ax_next_check:
+            return
         with self._lock:
-            has_clients = bool(self._subscribers)
             agy_running = any(
                 item.get("provider") == "antigravity" and item.get("state") == "running"
                 for item in self._sessions.values()
             )
-            if not agy_running or not has_clients:
-                self._agy_ax_waiting = False
-                return
-        if now < self._agy_ax_backoff_until or now < self._agy_ax_next_check:
+        if not agy_running:
+            self._agy_ax_waiting = False
             return
 
-        self._agy_ax_next_check = now + 1.5
+        self._agy_ax_next_check = now + 0.65
         jxa = (
             'var se = Application("System Events");'
             'var procs = se.applicationProcesses.whose({name: {_contains: "Antigravity"}});'
@@ -531,68 +648,27 @@ class UniversalStatusHub:
                 ["osascript", "-l", "JavaScript", "-e", jxa],
                 capture_output=True,
                 text=True,
-                timeout=1.2,
+                timeout=0.55,
                 check=False,
             )
             out = (proc.stdout or "").strip()
             if "AX_ERR" in out or proc.returncode != 0:
-                with self._lock:
-                    self._agy_ax_waiting = False
+                self._agy_ax_waiting = False
                 self._agy_ax_backoff_until = now + 60.0
                 return
-            with self._lock:
-                self._agy_ax_waiting = (out == "WAITING")
+            self._agy_ax_waiting = (out == "WAITING")
         except Exception:
-            with self._lock:
-                self._agy_ax_waiting = False
+            self._agy_ax_waiting = False
             self._agy_ax_backoff_until = now + 30.0
-
-    def _compute_next_wait(self) -> Optional[float]:
-        """Compute exact seconds until next scheduled expiry or Accessibility check; None = sleep until event."""
-        now = time.time()
-        next_due: Optional[float] = None
-
-        def consider(ts: float) -> None:
-            nonlocal next_due
-            if next_due is None or ts < next_due:
-                next_due = ts
-
-        with self._lock:
-            for item in self._sessions.values():
-                st = item.get("state", "idle")
-                if st == "idle":
-                    continue
-                ttl = 600.0 if st in ("running", "waiting_user") else 300.0
-                consider(float(item.get("at", now)) + ttl)
-
-            for comp in self._completions:
-                consider(float(comp.get("at", now)) + 30.0)
-
-            if platform.system() == "Darwin" and self._subscribers:
-                agy_running = any(
-                    item.get("provider") == "antigravity" and item.get("state") == "running"
-                    for item in self._sessions.values()
-                )
-                if agy_running:
-                    ax_due = max(self._agy_ax_next_check, self._agy_ax_backoff_until)
-                    consider(ax_due if ax_due > now else now + 0.05)
-
-        if next_due is None:
-            return None
-        return max(0.05, next_due - now)
 
     def _watch_loop(self) -> None:
         while not self._stop_event.is_set():
-            self._wake_event.clear()
             try:
                 self._poll_antigravity_permission_ui()
                 self._refresh_and_broadcast()
             except Exception:
                 pass
-            if self._stop_event.is_set():
-                break
-            timeout = self._compute_next_wait()
-            self._wake_event.wait(timeout)
+            self._stop_event.wait(self.poll_interval)
 
     def get_current(self) -> Dict[str, Any]:
         with self._lock:
@@ -607,31 +683,23 @@ class UniversalStatusHub:
             phones = sum(1 for role in self._subscribers.values() if role == "phone")
             return phones, len(self._subscribers)
 
-    def subscribe(self, role: str = "phone") -> Tuple[queue.Queue, Dict[str, Any]]:
+    def subscribe(self, role: str = "phone") -> queue.Queue:
         q: queue.Queue = queue.Queue(maxsize=16)
         with self._lock:
             self._subscribers[q] = "preview" if role == "preview" else "phone"
-            snap = self._refresh_and_broadcast_locked()
-            # Clear any duplicate copy just enqueued into the brand-new queue so initial frame is sent once
-            while True:
-                try:
-                    q.get_nowait()
-                except queue.Empty:
-                    break
-            initial = dict(snap)
-        self._wake_event.set()
-        return q, initial
+        self._refresh_and_broadcast()
+        return q
 
     def unsubscribe(self, q: queue.Queue) -> None:
         with self._lock:
             self._subscribers.pop(q, None)
-            self._refresh_and_broadcast_locked()
-        self._wake_event.set()
+        self._refresh_and_broadcast()
 
-    def _broadcast_locked(self, payload: Dict[str, Any]) -> None:
-        """Caller MUST hold self._lock."""
+    def _broadcast(self, payload: Dict[str, Any]) -> None:
         data = json.dumps(payload, ensure_ascii=False)
-        for q in list(self._subscribers.keys()):
+        with self._lock:
+            subs = list(self._subscribers.keys())
+        for q in subs:
             try:
                 q.put_nowait(data)
             except queue.Full:
@@ -650,16 +718,7 @@ class LanDiscoveryResponder:
         self.discovery_port = discovery_port
         self._stop = threading.Event()
         self._sock: Optional[socket.socket] = None
-        self._cached_lan_ip: str = ""
-        self._cached_lan_ip_at: float = 0.0
         self._thread = threading.Thread(target=self._run, daemon=True)
-
-    def _get_cached_lan_ip(self) -> str:
-        now = time.monotonic()
-        if not self._cached_lan_ip or (now - self._cached_lan_ip_at) >= 10.0:
-            self._cached_lan_ip = get_lan_ip()
-            self._cached_lan_ip_at = now
-        return self._cached_lan_ip
 
     def start(self) -> None:
         self._thread.start()
@@ -687,7 +746,7 @@ class LanDiscoveryResponder:
             try:
                 data, addr = sock.recvfrom(512)
                 if b"MI_REAR_PET_DISCOVER" in data:
-                    lan_ip = self._get_cached_lan_ip()
+                    lan_ip = get_lan_ip()
                     reply = json.dumps(
                         {
                             "service": "mi-rear-pet",
@@ -708,65 +767,13 @@ class LanDiscoveryResponder:
 
 
 def make_handler(hub: UniversalStatusHub, port: int):
-    admin_token = secrets.token_urlsafe(24)
-
     class PetRequestHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
-        timeout = HTTP_SOCKET_TIMEOUT_SEC
 
         def log_message(self, format: str, *args) -> None:
             client_ip = self.client_address[0] if self.client_address else ""
-            if client_ip and client_ip not in ("127.0.0.1", "::1", "::ffff:127.0.0.1"):
+            if client_ip and client_ip not in ("127.0.0.1", "::1"):
                 print(f"[局域网设备 {client_ip}] {format % args}", flush=True)
-
-        def _is_loopback_client(self) -> bool:
-            ip = self.client_address[0] if self.client_address else ""
-            return ip in ("127.0.0.1", "::1", "::ffff:127.0.0.1")
-
-        def _is_loopback_host(self) -> bool:
-            raw_host = (self.headers.get("Host") or "").strip().lower()
-            if not raw_host:
-                return True
-            if raw_host.startswith("["):
-                host_part = raw_host.split("]", 1)[0].lstrip("[")
-            else:
-                host_part = raw_host.split(":", 1)[0]
-            return host_part in ("127.0.0.1", "localhost", "::1")
-
-        def _is_allowed_local_origin(self) -> bool:
-            origin = (self.headers.get("Origin") or "").strip()
-            if not origin:
-                return True
-            try:
-                u = urlparse(origin)
-            except Exception:
-                return False
-            if u.scheme not in ("http", "https"):
-                return False
-            if (u.hostname or "").lower() not in ("127.0.0.1", "localhost", "::1"):
-                return False
-            if u.port is not None and u.port != port:
-                return False
-            return True
-
-        def _require_local_client(self, require_token: bool = False) -> bool:
-            if not (self._is_loopback_client() and self._is_loopback_host() and self._is_allowed_local_origin()):
-                self._send_json(
-                    {"ok": False, "error": "Forbidden: local console only"},
-                    HTTPStatus.FORBIDDEN,
-                    allow_cors=False,
-                )
-                return False
-            if require_token:
-                supplied = (self.headers.get("X-Mi-Admin-Token") or "").strip()
-                if not supplied or not secrets.compare_digest(supplied, admin_token):
-                    self._send_json(
-                        {"ok": False, "error": "Forbidden: invalid admin token"},
-                        HTTPStatus.FORBIDDEN,
-                        allow_cors=False,
-                    )
-                    return False
-            return True
 
         def _send_bytes(
             self,
@@ -775,7 +782,6 @@ def make_handler(hub: UniversalStatusHub, port: int):
             status: int = HTTPStatus.OK,
             extra_headers: Optional[Dict[str, str]] = None,
             head_only: bool = False,
-            allow_cors: bool = True,
         ) -> None:
             self.close_connection = True
             self.send_response(status)
@@ -783,9 +789,8 @@ def make_handler(hub: UniversalStatusHub, port: int):
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Connection", "close")
             self.send_header("Cache-Control", "no-cache, no-store, must-revalidate")
-            if allow_cors:
-                self.send_header("Access-Control-Allow-Origin", "*")
-                self.send_header("Access-Control-Allow-Private-Network", "true")
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Access-Control-Allow-Private-Network", "true")
             if extra_headers:
                 for k, v in extra_headers.items():
                     self.send_header(k, v)
@@ -799,9 +804,9 @@ def make_handler(hub: UniversalStatusHub, port: int):
         def do_GET(self) -> None:
             self._handle_get_or_head(head_only=False)
 
-        def _send_json(self, obj: Any, status: int = HTTPStatus.OK, allow_cors: bool = False) -> None:
+        def _send_json(self, obj: Any, status: int = HTTPStatus.OK) -> None:
             body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
-            self._send_bytes(body, "application/json; charset=utf-8", status, allow_cors=allow_cors)
+            self._send_bytes(body, "application/json; charset=utf-8", status)
 
         def _read_json_body(self) -> Dict[str, Any]:
             try:
@@ -810,10 +815,7 @@ def make_handler(hub: UniversalStatusHub, port: int):
                 length = 0
             if length <= 0 or length > 256 * 1024:
                 return {}
-            try:
-                raw = self.rfile.read(length)
-            except (TimeoutError, socket.timeout, OSError):
-                return {}
+            raw = self.rfile.read(length)
             try:
                 parsed = json.loads(raw.decode("utf-8"))
                 return parsed if isinstance(parsed, dict) else {}
@@ -821,31 +823,12 @@ def make_handler(hub: UniversalStatusHub, port: int):
                 return {}
 
         def do_OPTIONS(self) -> None:
-            path = urlparse(self.path).path
-            public_get_paths = (
-                "/",
-                "/index.html",
-                "/manifest.json",
-                "/icon.svg",
-                "/api/status",
-                "/api/info",
-                "/api/events",
-                "/api/qr.svg",
-                "/download/MiRearPet.apk",
-                "/download/Shizuku.apk",
-            )
             self.close_connection = True
-            if path not in public_get_paths:
-                self.send_response(HTTPStatus.FORBIDDEN)
-                self.send_header("Connection", "close")
-                self.send_header("Content-Length", "0")
-                self.end_headers()
-                return
             self.send_response(HTTPStatus.NO_CONTENT)
             self.send_header("Connection", "close")
             self.send_header("Access-Control-Allow-Origin", "*")
             self.send_header("Access-Control-Allow-Private-Network", "true")
-            self.send_header("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS")
+            self.send_header("Access-Control-Allow-Methods", "GET, HEAD, POST, OPTIONS")
             self.send_header("Access-Control-Allow-Headers", "Content-Type")
             self.end_headers()
 
@@ -854,23 +837,23 @@ def make_handler(hub: UniversalStatusHub, port: int):
             path = parsed.path
 
             if path == "/api/event":
-                if not self._require_local_client(require_token=False):
-                    return
                 body = self._read_json_body()
                 res = hub.accept_event(body)
-                self._send_json(res, HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST, allow_cors=False)
+                self._send_json(res, HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST)
                 return
 
             if path == "/api/test":
-                if not self._require_local_client(require_token=False):
-                    return
                 body = self._read_json_body()
                 provider = str(body.get("provider", "codex"))
                 state = str(body.get("state", "running"))
                 if state == "idle":
-                    hub.clear_test_sessions()
-                    self._send_json({"ok": True, "provider": provider, "state": "idle"}, allow_cors=False)
+                    # 「恢复空闲」要真的回到空闲：连真实会话一起清掉，
+                    # 否则真实会话还在 running，按一下等于没按。
+                    hub.reset_provider(provider)
+                    self._send_json({"ok": True, "provider": provider, "state": "idle"})
                     return
+                # 联调状态要独占该 provider，否则会被同 provider 的真实会话按优先级压掉。
+                hub.reset_provider(provider)
                 res = hub.accept_event(
                     {
                         "provider": provider,
@@ -881,76 +864,105 @@ def make_handler(hub: UniversalStatusHub, port: int):
                         "completion": state == "completed_unread",
                     }
                 )
-                self._send_json(res, HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST, allow_cors=False)
+                self._send_json(res, HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST)
                 return
 
             if path == "/api/ack":
-                if not self._require_local_client(require_token=False):
-                    return
                 hub.acknowledge_all()
-                self._send_json({"ok": True}, allow_cors=False)
+                self._send_json({"ok": True})
+                return
+
+            if path == "/api/notify":
+                res = hub.add_notification(self._read_json_body())
+                self._send_json(res, HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST)
+                return
+
+            if path == "/api/notify/ack":
+                body = self._read_json_body()
+                ids = body.get("ids")
+                if not isinstance(ids, list):
+                    ids = [str(body["id"])] if body.get("id") else []
+                res = hub.acknowledge_notifications(ids=ids, all_items=bool(body.get("all")))
+                self._send_json(res)
                 return
 
             if path == "/api/agents/install":
-                if not self._require_local_client(require_token=True):
-                    return
                 body = self._read_json_body()
                 agent = str(body.get("agent", "")).strip().lower()
                 res = hook_manager.install_agent(agent)
-                self._send_json(res, HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST, allow_cors=False)
+                self._send_json(res, HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST)
                 return
 
             if path == "/api/agents/remove":
-                if not self._require_local_client(require_token=True):
-                    return
                 body = self._read_json_body()
                 agent = str(body.get("agent", "")).strip().lower()
                 res = hook_manager.remove_agent(agent)
-                self._send_json(res, HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST, allow_cors=False)
+                self._send_json(res, HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST)
+                return
+
+            if path == "/api/launch-config":
+                res = save_launch_config(self._read_json_body())
+                self._send_json(res, HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST)
+                return
+
+            if path == "/api/skin":
+                body = self._read_json_body()
+                skin = str(body.get("skin") or "").strip()
+                if skin not in VALID_SKINS:
+                    self._send_json({"ok": False, "error": "invalid skin"}, HTTPStatus.BAD_REQUEST)
+                    return
+                # 排查用：记录每次皮肤写入的来源，便于定位「皮肤自己变回去」是谁干的
+                try:
+                    _log = Path.home() / ".local" / "state" / "mi-rear-pet" / "skin_writes.log"
+                    _log.parent.mkdir(parents=True, exist_ok=True)
+                    with _log.open("a", encoding="utf-8") as _fh:
+                        _fh.write(
+                            f"{time.strftime('%Y-%m-%d %H:%M:%S')} skin={skin} "
+                            f"from={self.client_address[0]} "
+                            f"ua={self.headers.get('User-Agent', '-')!r} "
+                            f"ref={self.headers.get('Referer', '-')!r}\n"
+                        )
+                except Exception:
+                    pass
+                # 写桌宠 cfg，保留现有位置；桌宠每秒轮询 /api/skin 热加载皮肤
+                data = {"x": 200, "y": 200, "skin": skin}
+                try:
+                    raw = json.loads(PET_CFG_PATH.read_text(encoding="utf-8-sig"))
+                    if isinstance(raw, dict):
+                        if raw.get("x") is not None:
+                            data["x"] = raw.get("x")
+                        if raw.get("y") is not None:
+                            data["y"] = raw.get("y")
+                except Exception:
+                    pass
+                try:
+                    PET_CFG_PATH.write_text(
+                        json.dumps(data, ensure_ascii=False), encoding="utf-8")
+                    self._send_json({"ok": True, "skin": skin})
+                except OSError as exc:
+                    self._send_json({"ok": False, "error": str(exc)},
+                                    HTTPStatus.INTERNAL_SERVER_ERROR)
                 return
 
             if path == "/api/client-log":
-                if not self._require_local_client(require_token=False):
-                    return
                 try:
                     length = int(self.headers.get("Content-Length", "0"))
                 except ValueError:
                     length = 0
-                try:
-                    raw = self.rfile.read(min(max(length, 0), 256 * 1024)) if length > 0 else b""
-                except (TimeoutError, socket.timeout, OSError):
-                    raw = b""
+                raw = self.rfile.read(min(max(length, 0), 256 * 1024)) if length > 0 else b""
                 text = raw.decode("utf-8", errors="replace").strip()
                 if text:
                     log_path = Path.home() / ".local" / "state" / "mi-rear-pet" / "android_client.log"
                     try:
-                        with _CLIENT_LOG_LOCK:
-                            log_path.parent.mkdir(parents=True, exist_ok=True)
-                            with log_path.open("a", encoding="utf-8") as fh:
-                                fh.write(text + "\n")
-                            size = log_path.stat().st_size
-                            if size > CLIENT_LOG_MAX_BYTES:
-                                with log_path.open("rb") as fh:
-                                    fh.seek(max(0, size - CLIENT_LOG_KEEP_BYTES))
-                                    raw_tail = fh.read(CLIENT_LOG_KEEP_BYTES)
-                                nl = raw_tail.find(b"\n")
-                                if nl != -1 and nl + 1 < len(raw_tail):
-                                    raw_tail = raw_tail[nl + 1 :]
-                                else:
-                                    # Advance past any leading UTF-8 continuation bytes (0x80..0xBF)
-                                    idx = 0
-                                    while idx < len(raw_tail) and (raw_tail[idx] & 0xC0) == 0x80:
-                                        idx += 1
-                                    raw_tail = raw_tail[idx:]
-                                tmp_path = log_path.with_suffix(".log.tmp")
-                                tmp_path.write_bytes(raw_tail)
-                                os.replace(tmp_path, log_path)
+                        log_path.parent.mkdir(parents=True, exist_ok=True)
+                        with log_path.open("a", encoding="utf-8") as fh:
+                            fh.write(text + "\n")
                     except OSError:
                         pass
-                self._send_json({"ok": True}, allow_cors=False)
+                self._send_json({"ok": True})
                 return
 
-            self._send_json({"ok": False, "error": "Not Found"}, HTTPStatus.NOT_FOUND, allow_cors=False)
+            self._send_json({"ok": False, "error": "Not Found"}, HTTPStatus.NOT_FOUND)
 
         def _handle_get_or_head(self, head_only: bool = False) -> None:
             parsed = urlparse(self.path)
@@ -968,9 +980,8 @@ def make_handler(hub: UniversalStatusHub, port: int):
                 lan_url = f"http://{lan_ip}:{port}/"
                 apk_ok = APK_PATH.is_file()
                 shizuku_ok = SHIZUKU_APK_PATH.is_file()
-                apk_vc, apk_vn, apk_sha256 = _read_apk_dist_metadata()
+                apk_vc, apk_vn = _read_apk_manifest_version()
                 phones, total = hub.get_connected_counts()
-                is_local = self._is_loopback_client() and self._is_loopback_host()
                 body = json.dumps(
                     {
                         "version": "2.1",
@@ -983,7 +994,6 @@ def make_handler(hub: UniversalStatusHub, port: int):
                         "apk_available": apk_ok,
                         "apk_version_code": apk_vc,
                         "apk_version_name": apk_vn,
-                        "apk_sha256": apk_sha256,
                         "apk_url": f"http://{lan_ip}:{port}/download/MiRearPet.apk",
                         "apk_size_kb": round(APK_PATH.stat().st_size / 1024, 1) if apk_ok else 0,
                         "shizuku_apk_available": shizuku_ok,
@@ -991,7 +1001,7 @@ def make_handler(hub: UniversalStatusHub, port: int):
                         "shizuku_apk_size_mb": round(SHIZUKU_APK_PATH.stat().st_size / (1024 * 1024), 2) if shizuku_ok else 0,
                         "connected_phones": phones,
                         "connected_clients": total,
-                        "recent_events": hub.get_recent_events() if is_local else [],
+                        "recent_events": hub.get_recent_events(),
                     },
                     ensure_ascii=False,
                 ).encode("utf-8")
@@ -999,18 +1009,21 @@ def make_handler(hub: UniversalStatusHub, port: int):
                 return
 
             if path == "/api/client-log":
-                if not self._require_local_client(require_token=False):
-                    return
                 log_path = Path.home() / ".local" / "state" / "mi-rear-pet" / "android_client.log"
                 content = log_path.read_text(encoding="utf-8", errors="replace") if log_path.is_file() else ""
-                self._send_bytes(content.encode("utf-8"), "text/plain; charset=utf-8", head_only=head_only, allow_cors=False)
+                self._send_bytes(content.encode("utf-8"), "text/plain; charset=utf-8", head_only=head_only)
                 return
 
             if path == "/api/agents":
-                if not self._require_local_client(require_token=False):
-                    return
                 body = json.dumps({"agents": hook_manager.get_agents_status()}, ensure_ascii=False).encode("utf-8")
-                self._send_bytes(body, "application/json; charset=utf-8", head_only=head_only, allow_cors=False)
+                self._send_bytes(body, "application/json; charset=utf-8", head_only=head_only)
+                return
+
+            if path == "/api/launch-config":
+                body = json.dumps(
+                    {"ok": True, "config": load_launch_config()}, ensure_ascii=False
+                ).encode("utf-8")
+                self._send_bytes(body, "application/json; charset=utf-8", head_only=head_only)
                 return
 
             if path == "/api/qr.svg":
@@ -1074,6 +1087,13 @@ def make_handler(hub: UniversalStatusHub, port: int):
                     )
                 return
 
+            if path == "/api/notifications":
+                body = json.dumps(
+                    {"notifications": hub.get_notifications()}, ensure_ascii=False
+                ).encode("utf-8")
+                self._send_bytes(body, "application/json; charset=utf-8", head_only=head_only)
+                return
+
             if path == "/api/events":
                 if head_only:
                     self._send_bytes(b"", "text/event-stream; charset=utf-8", head_only=True)
@@ -1082,10 +1102,23 @@ def make_handler(hub: UniversalStatusHub, port: int):
                 self._handle_sse(role)
                 return
 
+            if path == "/api/skin":
+                skin = "default"
+                pos = {}
+                try:
+                    raw = json.loads(PET_CFG_PATH.read_text(encoding="utf-8-sig"))
+                    if isinstance(raw, dict):
+                        skin = str(raw.get("skin") or "default")
+                        if raw.get("x") is not None:
+                            pos = {"x": raw.get("x"), "y": raw.get("y")}
+                except Exception:
+                    pass
+                self._send_json({"ok": True, "skin": skin, "valid": list(VALID_SKINS), **pos})
+                return
+
             rel = "index.html" if path in ("/", "") else path.lstrip("/")
-            web_root = WEB_DIR.resolve()
-            target = (WEB_DIR / rel).resolve()
-            if not target.is_relative_to(web_root) or not target.is_file():
+            target = resolve_static(rel)
+            if target is None:
                 self._send_bytes(b"Not Found", "text/plain; charset=utf-8", HTTPStatus.NOT_FOUND, head_only=head_only)
                 return
 
@@ -1097,15 +1130,7 @@ def make_handler(hub: UniversalStatusHub, port: int):
 
             try:
                 body = target.read_bytes()
-                is_local_index = (
-                    rel == "index.html"
-                    and self._is_loopback_client()
-                    and self._is_loopback_host()
-                )
-                if is_local_index:
-                    meta_tag = f'  <meta name="mi-admin-token" content="{admin_token}" />\n</head>'.encode("utf-8")
-                    body = body.replace(b"</head>", meta_tag, 1)
-                self._send_bytes(body, ctype, head_only=head_only, allow_cors=not is_local_index)
+                self._send_bytes(body, ctype, head_only=head_only)
             except OSError:
                 self._send_bytes(
                     b"Internal Error",
@@ -1115,20 +1140,6 @@ def make_handler(hub: UniversalStatusHub, port: int):
                 )
 
         def _handle_sse(self, role: str) -> None:
-            _, total_clients = hub.get_connected_counts()
-            if total_clients >= MAX_SSE_SUBSCRIBERS:
-                self._send_json(
-                    {"ok": False, "error": "Too many SSE subscribers"},
-                    HTTPStatus.SERVICE_UNAVAILABLE,
-                    allow_cors=True,
-                )
-                return
-
-            try:
-                self.connection.settimeout(HTTP_SOCKET_TIMEOUT_SEC)
-            except OSError:
-                pass
-
             self.send_response(HTTPStatus.OK)
             self.send_header("Content-Type", "text/event-stream; charset=utf-8")
             self.send_header("Cache-Control", "no-cache")
@@ -1137,29 +1148,24 @@ def make_handler(hub: UniversalStatusHub, port: int):
             self.send_header("Access-Control-Allow-Origin", "*")
             self.end_headers()
 
-            q, initial_snap = hub.subscribe(role=role)
+            q = hub.subscribe(role=role)
             try:
-                initial = json.dumps(initial_snap, ensure_ascii=False)
+                initial = json.dumps(hub.get_current(), ensure_ascii=False)
                 self.wfile.write(f"data: {initial}\n\n".encode("utf-8"))
                 self.wfile.flush()
 
-                while not hub.is_stopped():
+                while True:
                     try:
-                        data = q.get(timeout=25.0)
-                        if data is None:
-                            break
+                        data = q.get(timeout=15.0)
                         self.wfile.write(f"data: {data}\n\n".encode("utf-8"))
                         self.wfile.flush()
                     except queue.Empty:
-                        if hub.is_stopped():
-                            break
                         self.wfile.write(b": ping\n\n")
                         self.wfile.flush()
-            except (BrokenPipeError, ConnectionResetError, TimeoutError, socket.timeout, OSError):
+            except (BrokenPipeError, ConnectionResetError, OSError):
                 pass
             finally:
                 hub.unsubscribe(q)
-                self.close_connection = True
 
     return PetRequestHandler
 
@@ -1168,152 +1174,73 @@ class QuietThreadingHTTPServer(ThreadingHTTPServer):
     """Suppress noisy stack traces when mobile browsers sleep or reset keep-alive sockets."""
 
     daemon_threads = True
-    allow_reuse_address = os.name != "nt"
-
-    def __init__(self, server_address, RequestHandlerClass):
-        self._conn_lock = threading.Lock()
-        self._active_sockets: Set[socket.socket] = set()
-        super().__init__(server_address, RequestHandlerClass)
-
-    def process_request(self, request, client_address) -> None:
-        with self._conn_lock:
-            if len(self._active_sockets) >= MAX_CONCURRENT_CONNS:
-                try:
-                    request.sendall(
-                        b"HTTP/1.1 503 Service Unavailable\r\n"
-                        b"Connection: close\r\n"
-                        b"Content-Length: 0\r\n\r\n"
-                    )
-                except OSError:
-                    pass
-                self.shutdown_request(request)
-                return
-            self._active_sockets.add(request)
-        super().process_request(request, client_address)
-
-    def shutdown_request(self, request) -> None:
-        with self._conn_lock:
-            self._active_sockets.discard(request)
-        super().shutdown_request(request)
-
-    def shutdown_active_sockets(self) -> None:
-        with self._conn_lock:
-            socks = list(self._active_sockets)
-            self._active_sockets.clear()
-        for sock in socks:
-            try:
-                sock.shutdown(socket.SHUT_RDWR)
-            except OSError:
-                pass
-            try:
-                sock.close()
-            except OSError:
-                pass
+    allow_reuse_address = True
 
     def handle_error(self, request, client_address) -> None:
         exc = sys.exc_info()[1]
-        if isinstance(exc, (ConnectionResetError, BrokenPipeError, ConnectionAbortedError, TimeoutError, socket.timeout)):
+        if isinstance(exc, (ConnectionResetError, BrokenPipeError, ConnectionAbortedError, TimeoutError)):
             return
         super().handle_error(request, client_address)
 
 
-def _configure_stdio_utf8() -> None:
-    """Prevent UnicodeEncodeError on non-UTF-8 Windows consoles (e.g. English CP1252)."""
-    for stream in (sys.stdout, sys.stderr):
-        if hasattr(stream, "reconfigure"):
-            try:
-                stream.reconfigure(encoding="utf-8", errors="replace")
-            except Exception:
-                pass
+_SINGLETON_HANDLE = None
 
 
-def _check_existing_server(port: int) -> Optional[Dict[str, Any]]:
-    """Return /api/status payload if Mi Rear Pet is already running on localhost:port."""
+def _acquire_single_instance() -> bool:
+    """防止 server 多开。
+
+    HTTPServer 的 allow_reuse_address=True 在 Windows 上等价于 SO_REUSEADDR，
+    会允许多个进程同时绑定同一端口，导致请求被随机分到旧代码进程
+    （表现为状态衰减、TTL 等行为时旧时新）。命名互斥体保证全局只有一个实例。
+    """
+    global _SINGLETON_HANDLE
+    import os
+    if os.name != "nt":
+        return True
     try:
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-        with opener.open(f"http://127.0.0.1:{port}/api/status", timeout=1.0) as resp:
-            if resp.status != 200:
-                return None
-            data = json.loads(resp.read().decode("utf-8", errors="replace"))
-            if isinstance(data, dict) and data.get("hub_online") is True and "providers" in data:
-                return data
+        import ctypes
+        from ctypes import wintypes
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateMutexW.argtypes = (wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR)
+        k32.CreateMutexW.restype = wintypes.HANDLE
+        # 互斥名默认固定，保证全局只有一个服务端。允许用环境变量改名：
+        # 换端口 + 换互斥名就能在同一台机器上另起一个「测试用」实例而不打架，
+        # 打包自检正是靠这个在备用端口上把服务端真正跑一遍（否则第二个实例
+        # 直接被这里挡掉，自检永远只能得出「起不来」的错误结论）。
+        name = (os.environ.get("MIPET_SERVER_MUTEX") or "").strip() \
+            or "Local\\MiRearPetServerSingleton"
+        h = k32.CreateMutexW(None, False, name)
+        if ctypes.get_last_error() == 183:  # ERROR_ALREADY_EXISTS
+            return False
+        _SINGLETON_HANDLE = h  # 保活到进程结束，退出时由系统释放
+        return True
     except Exception:
-        pass
-    return None
-
-
-def _open_browser(url: str) -> None:
-    """Open desktop console URL in the default browser with Windows fallbacks."""
-    try:
-        import webbrowser
-
-        if webbrowser.open(url):
-            return
-    except Exception:
-        pass
-    if os.name == "nt":
-        try:
-            os.startfile(url)  # type: ignore[attr-defined]
-            return
-        except Exception:
-            pass
-        try:
-            subprocess.Popen(["cmd", "/c", "start", "", url], shell=False)
-        except Exception:
-            pass
+        return True  # 拿不到锁也不阻塞服务（降级为原行为）
 
 
 def main() -> None:
-    _configure_stdio_utf8()
-
-    parser = argparse.ArgumentParser(description="Xiaomi Rear Screen AI Pet Standalone Server")
+    if not _acquire_single_instance():
+        return
+    parser = argparse.ArgumentParser(description="AI Status Pet Standalone Server")
     parser.add_argument("--host", default="0.0.0.0", help="Bind host (default: 0.0.0.0)")
     parser.add_argument("--port", type=int, default=8765, help="Bind port (default: 8765)")
     parser.add_argument("--open", action="store_true", help="Auto-open desktop preview & setup console in browser")
     args = parser.parse_args()
 
-    console_url = f"http://127.0.0.1:{args.port}/?preview=1"
-
-    existing = _check_existing_server(args.port)
-    if existing is not None:
-        lan_ip = get_lan_ip()
-        print("=" * 64)
-        print(f"  检测到「小米妙享背屏 AI 桌宠」服务已在端口 {args.port} 运行中！")
-        print(f"  电脑控制台/预览 : {console_url}")
-        print(f"  手机局域网直连  : http://{lan_ip}:{args.port}/")
-        print("=" * 64)
-        if args.open:
-            print("  正在为你重新打开浏览器控制台...")
-            _open_browser(console_url)
-            time.sleep(2.5)
-        return
-
     hub = UniversalStatusHub()
-    try:
-        server = QuietThreadingHTTPServer((args.host, args.port), make_handler(hub, args.port))
-    except OSError as exc:
-        winerr = getattr(exc, "winerror", None)
-        print("=" * 64)
-        print(f"  [错误] 无法监听端口 {args.port}：{exc}")
-        if winerr == 10013:
-            print("  可能原因：Windows 的 Hyper-V / WSL / Docker 保留了该端口段，或被安全软件拦截。")
-            print("  解决建议：可尝试在命令行运行 python server.py --port 18765 --open，")
-            print("           或右键以管理员运行「Windows放行防火墙8765端口.bat」后重试。")
-        elif exc.errno == errno.EADDRINUSE or winerr == 10048:
-            print(f"  可能原因：端口 {args.port} 已被本机其他程序占用。")
-            print(f"  解决建议：关闭占用 {args.port} 端口的程序，或改用其他端口启动。")
-        print("=" * 64)
-        sys.exit(1)
-
     hub.start()
+
     discovery = LanDiscoveryResponder(http_port=args.port)
     discovery.start()
 
+    server = QuietThreadingHTTPServer((args.host, args.port), make_handler(hub, args.port))
+
     lan_ip = get_lan_ip()
+    console_url = f"http://127.0.0.1:{args.port}/?preview=1"
     phone_url = f"http://{lan_ip}:{args.port}/"
 
     print("=" * 64)
-    print("  小米妙享背屏 AI 桌宠 · 通用独立版服务已启动 (v2.1.9)")
+    print("  AI 状态萌宠 · 通用独立版服务已启动 (v2.0)")
     print("=" * 64)
     print(f"  电脑控制台/预览 : {console_url}")
     print(f"  手机局域网直连  : {phone_url}")
@@ -1323,7 +1250,9 @@ def main() -> None:
     print("=" * 64)
 
     if args.open:
-        threading.Timer(0.6, lambda: _open_browser(console_url)).start()
+        import webbrowser
+
+        threading.Timer(0.6, lambda: webbrowser.open(console_url)).start()
 
     try:
         server.serve_forever()
@@ -1332,7 +1261,6 @@ def main() -> None:
     finally:
         discovery.stop()
         hub.stop()
-        server.shutdown_active_sockets()
         server.server_close()
 
 

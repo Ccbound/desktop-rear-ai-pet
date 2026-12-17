@@ -7,3 +7,10 @@ android/mirearpet.jks
 release/
 video/
 docs/
+
+# 本地运行产生，不入库
+octopet_desktop.cfg
+octopet_lastrect.log
+octopet_trace.log
+*.log
+*.zip

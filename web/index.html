@@ -6,14 +6,9 @@
   <meta name="theme-color" content="#000000" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="mobile-web-app-capable" content="yes" />
-  <script>
-    if (location.protocol !== "file:") {
-      for (const [rel, href] of [["manifest", "/manifest.json"], ["icon", "/icon.svg"]]) {
-        document.head.appendChild(Object.assign(document.createElement("link"), { rel, href }));
-      }
-    }
-  </script>
-  <title>Mi Rear AI Pet</title>
+  <link rel="manifest" href="/manifest.json" />
+  <link rel="icon" href="/icon.svg" type="image/svg+xml" />
+  <title>AI 状态萌宠</title>
   <style>
     :root {
       --bg: #000000;
@@ -51,56 +46,6 @@
       display: block;
     }
 
-    /* Android 17 / display rotation fallback: auto-align exact delta (-90 / 90 / 180 deg) */
-    body.rear-rot-m90 .preview-shell,
-    body.rear-rot-m90 #settingsModal,
-    body.rear-rot-p90 .preview-shell,
-    body.rear-rot-p90 #settingsModal {
-      position: fixed;
-      top: 50%;
-      left: 50%;
-      right: auto;
-      bottom: auto;
-      width: 100vh;
-      height: 100vw;
-      max-width: none !important;
-      max-height: none !important;
-      transform-origin: center center;
-    }
-
-    body.rear-rot-m90 .preview-shell,
-    body.rear-rot-m90 #settingsModal {
-      transform: translate(-50%, -50%) rotate(-90deg);
-    }
-
-    body.rear-rot-p90 .preview-shell,
-    body.rear-rot-p90 #settingsModal {
-      transform: translate(-50%, -50%) rotate(90deg);
-    }
-
-    body.rear-rot-180 .preview-shell,
-    body.rear-rot-180 #settingsModal {
-      position: fixed;
-      top: 50%;
-      left: 50%;
-      right: auto;
-      bottom: auto;
-      width: 100vw;
-      height: 100vh;
-      max-width: none !important;
-      max-height: none !important;
-      transform: translate(-50%, -50%) rotate(180deg);
-      transform-origin: center center;
-    }
-
-    body.rear-rot-m90 .device-frame,
-    body.rear-rot-p90 .device-frame,
-    body.rear-rot-180 .device-frame {
-      width: 100% !important;
-      height: 100% !important;
-      aspect-ratio: auto !important;
-    }
-
     body:not(.preview-mode) .device-frame {
       width: 100%;
       height: 100%;
@@ -110,9 +55,7 @@
       background: #000;
     }
 
-    body:not(.preview-mode):not(.app-preview) .camera-overlay,
-    body.app-preview #settingsCorner,
-    body.app-preview #settingsModal,
+    body:not(.preview-mode) .camera-overlay,
     body:not(.preview-mode) .preview-header,
     body:not(.preview-mode) .preview-dock,
     body:not(.preview-mode) .setup-console {
@@ -547,6 +490,75 @@
       min-height: 15px;
     }
 
+    .launch-config {
+      margin-top: 10px;
+      padding-top: 9px;
+      border-top: 1px solid rgba(255, 255, 255, 0.07);
+    }
+
+    .launch-config-head,
+    .launch-config-foot {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 7px;
+    }
+
+    .launch-config-head > span:first-child {
+      font-size: 11px;
+      font-weight: 600;
+      color: #dceaf6;
+    }
+
+    .launch-config-foot {
+      margin: 8px 0 0;
+    }
+
+    .launch-row {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      margin-bottom: 5px;
+    }
+
+    .launch-row label {
+      width: 104px;
+      flex-shrink: 0;
+      font-size: 10.5px;
+      color: rgba(255, 255, 255, 0.68);
+      white-space: nowrap;
+    }
+
+    .launch-path {
+      flex: 1;
+      min-width: 0;
+      appearance: none;
+      background: rgba(255, 255, 255, 0.05);
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      border-radius: 8px;
+      color: #e8f5ff;
+      font-size: 10.5px;
+      padding: 5px 8px;
+      outline: none;
+    }
+
+    .launch-path:focus {
+      border-color: rgba(52, 232, 255, 0.6);
+      background: rgba(52, 232, 255, 0.07);
+    }
+
+    .launch-path::placeholder {
+      color: rgba(255, 255, 255, 0.28);
+    }
+
+    .launch-select {
+      flex: 1;
+      min-width: 0;
+      border-radius: 8px;
+      padding: 5px 22px 5px 9px;
+    }
+
     .preview-header {
       text-align: center;
     }
@@ -587,7 +599,7 @@
       overflow: hidden;
     }
 
-    /* Realistic Leica Dual-Lens Cutout Overlay (Desktop and App previews) */
+    /* Realistic Leica Dual-Lens Cutout Overlay (Desktop Preview Only) */
     .camera-overlay {
       position: absolute;
       inset: 0;
@@ -864,6 +876,23 @@
       color: #a8ffd4;
     }
 
+    /* 出错/失败：与 STATE_COLOR.failed (255,72,92) 同色系，
+       让「失败」「推出错」一眼能认出是红色那条状态 */
+    .btn.danger {
+      border-color: rgba(255, 72, 92, 0.38);
+      color: #ffc3cb;
+    }
+
+    .btn.danger:hover {
+      background: rgba(255, 72, 92, 0.16);
+    }
+
+    .btn.danger.active {
+      background: rgba(255, 72, 92, 0.2);
+      border-color: rgba(255, 72, 92, 0.75);
+      color: #ffd2d8;
+    }
+
     .slider-group {
       display: inline-flex;
       align-items: center;
@@ -897,14 +926,6 @@
         padding: 8px 12px 8px 30%;
         justify-content: flex-end;
       }
-    }
-
-    /* When CSS portrait->landscape rotation fallback is active on compact rear screen,
-       physical viewport is portrait so the landscape media query won't match; keep drawer camera-safe. */
-    body.rear-rot-m90 #settingsModal,
-    body.rear-rot-p90 #settingsModal {
-      padding: 8px 12px 8px 30%;
-      justify-content: flex-end;
     }
 
     #settingsModal.open {
@@ -950,67 +971,12 @@
       font-size: 11px;
       padding: 4px 9px;
     }
-
-    .mood-section {
-      display: flex;
-      flex-direction: column;
-      gap: 6px;
-      padding-bottom: 7px;
-      border-bottom: 1px solid rgba(255, 255, 255, 0.08);
-    }
-
-    .mood-section-label {
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      font-size: 11px;
-      color: rgba(255, 255, 255, 0.76);
-    }
-
-    .mood-pills {
-      display: flex;
-      gap: 5px;
-      flex-wrap: nowrap;
-    }
-
-    .mood-pill {
-      flex: 1;
-      min-width: 0;
-      appearance: none;
-      border: 1px solid rgba(255, 255, 255, 0.14);
-      background: rgba(255, 255, 255, 0.05);
-      color: rgba(235, 244, 255, 0.85);
-      font-size: 11.5px;
-      font-weight: 600;
-      padding: 6px 2px;
-      border-radius: 9px;
-      cursor: pointer;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      gap: 4px;
-      transition: all 0.15s ease;
-    }
-
-    .mood-pill .swatch {
-      width: 8px;
-      height: 8px;
-      border-radius: 50%;
-      flex-shrink: 0;
-    }
-
-    .mood-pill.active {
-      background: var(--pill-bg, rgba(52, 232, 255, 0.18));
-      border-color: var(--pill-bd, rgba(52, 232, 255, 0.78));
-      color: #ffffff;
-      box-shadow: 0 0 10px var(--pill-glow, rgba(52, 232, 255, 0.28));
-    }
   </style>
 </head>
 <body>
   <div class="preview-shell">
     <div class="preview-header">
-      <h1>小米妙享背屏 · AI 桌宠模拟器</h1>
+      <h1>AI 状态萌宠 · 多助手状态看板</h1>
       <p id="liveBanner">正在连接本机实时状态流...</p>
     </div>
 
@@ -1039,7 +1005,7 @@
         <button class="btn" data-sim="running">运行中</button>
         <button class="btn warn" data-sim="waiting">等待审批</button>
         <button class="btn mint" data-sim="completed">完成未读</button>
-        <button class="btn" data-sim="failed">失败</button>
+        <button class="btn danger" data-sim="failed">失败</button>
         <button class="btn" data-sim="multi">多 Agent 并发</button>
       </div>
       <div class="dock-row">
@@ -1051,17 +1017,21 @@
         </label>
         <label class="slider-group">
           眼睛大小
-          <input type="range" id="deskEyeScale" min="0.65" max="1.35" step="0.01" />
+          <input type="range" id="deskEyeScale" min="0.65" max="1.35" step="0.05" />
           <span id="deskEyeScaleVal">1.0</span>
         </label>
         <label class="slider-group">
           亮度
-          <input type="range" id="deskBright" min="0.3" max="1.0" step="0.01" />
-          <span id="deskBrightVal">78%</span>
+          <input type="range" id="deskBright" min="0.35" max="1.0" step="0.05" />
+          <span id="deskBrightVal">100%</span>
         </label>
         <button class="btn" id="deskClockToggle">空闲时钟: 开</button>
         <button class="btn" id="deskCutoutToggle">显示挖孔框</button>
         <button class="btn" id="deskResetBtn">重置默认</button>
+      </div>
+      <div class="dock-row" id="skinRow">
+        <span class="dock-label">皮肤</span>
+        <!-- 皮肤按钮由 JS 依据 SKINS 注册表动态生成 -->
       </div>
     </div>
 
@@ -1120,12 +1090,39 @@
             <option value="claude">Claude</option>
             <option value="workbuddy">WorkBuddy</option>
             <option value="cursor">Cursor</option>
-            <option value="custom">Task</option>
+            <option value="custom">Octop</option>
           </select>
           <button class="btn" data-live-test="running">推「运行中」</button>
           <button class="btn warn" data-live-test="waiting_user">推「等审批」</button>
           <button class="btn mint" data-live-test="completed_unread">推「任务完成」</button>
+          <button class="btn danger" data-live-test="failed">推「出错」</button>
           <button class="btn" data-live-test="idle">恢复空闲</button>
+        </div>
+        <div class="launch-config">
+          <div class="launch-config-head">
+            <span>双击桌宠打开</span>
+            <span class="mini-tag found">仅需设置默认软件</span>
+          </div>
+          <div class="launch-row">
+            <label for="defaultAppSelect">待机 / 困倦时</label>
+            <select class="agent-select launch-select" id="defaultAppSelect" aria-label="选择默认双击打开的软件">
+              <option value="">不设置</option>
+              <option value="octop">Octop</option>
+              <option value="workbuddy">WorkBuddy</option>
+              <option value="cursor">Cursor</option>
+              <option value="claude">Claude</option>
+              <option value="codex">Codex</option>
+              <option value="dsh">DeepSeek Harness</option>
+              <option value="antigravity">Antigravity</option>
+              <option value="gemini">Gemini</option>
+            </select>
+          </div>
+          <div class="agent-note" style="margin-top:5px;">
+            其他状态不用配置：桌宠当前显示哪个 AI，双击就自动打开对应软件；已运行的会切到前台。
+          </div>
+          <div class="launch-config-foot">
+            <button class="btn active" id="saveLaunchConfigBtn">保存默认软件</button>
+          </div>
         </div>
         <div class="console-toast" id="consoleToast"></div>
       </div>
@@ -1193,8 +1190,8 @@
             <div class="faq-box">
               <h4>4. 接入 Agent 后背屏没反应 & 背屏手势</h4>
               <ul>
-                <li><b>没反应先重启软件 & 信任钩子</b>：在卡片 1 点完「一键接入」后，务必<b>完全退出并重开一次</b>对应 AI 软件；如果使用的是 <b>Codex</b>，重启后还需进入 <b>Codex 设置 → Hooks</b>（或在命令行 Codex 输入 <code>/hooks</code>）逐条<b>信任</b>「Mi Rear AI Pet status」钩子（Codex 安全机制默认拦截未信任的外部 Hook）。</li>
-                <li><b>背屏手势说明</b>：单击左/右眼眨眼，点眉心雷达审视，<b>单指长按 2 秒</b>调出校准面板（支持一键重置默认）。</li>
+                <li><b>没反应先重启软件 & 信任钩子</b>：在卡片 1 点完「一键接入」后，务必<b>完全退出并重开一次</b>对应 AI 软件；如果使用的是 <b>Codex</b>，重启后还需进入 <b>Codex 设置 → Hooks</b>（或在命令行 Codex 输入 <code>/hooks</code>）逐条<b>信任</b>「AI Status Pet status」钩子（Codex 安全机制默认拦截未信任的外部 Hook）。</li>
+                <li><b>背屏手势说明</b>：单击左/右眼眨眼，点眉心雷达审视，左右轻滑触发超频/无语彩蛋，<b>单指长按 2 秒</b>调出校准面板（支持一键重置默认）。</li>
                 <li><b>遇到问题反馈</b>：展开手机 App 最底部的「诊断日志」点「复制日志」即可发给作者排查。</li>
               </ul>
             </div>
@@ -1224,24 +1221,10 @@
   <div id="settingsModal">
     <div class="modal-card">
       <div class="modal-head">
-        <span>背屏桌宠菜单</span>
+        <span>背屏布局校准</span>
         <div style="display:flex; align-items:center; gap:6px;">
           <button class="btn" id="mobResetBtn">重置默认</button>
           <button class="btn active" id="closeModalBtn">完成</button>
-        </div>
-      </div>
-      <div class="mood-section">
-        <div class="mood-section-label">
-          <span>桌宠颜色</span>
-          <span id="mobMoodHint" style="font-size:10px; color:rgba(255,255,255,0.52);">白 · 待机</span>
-        </div>
-        <div class="mood-pills" id="mobMoodPills">
-          <button class="mood-pill" id="mobMoodAuto" data-mood="auto" style="--pill-bg:rgba(145,175,210,0.20); --pill-bd:rgba(180,210,245,0.72); --pill-glow:rgba(150,195,255,0.24);">自动</button>
-          <button class="mood-pill" data-mood="idle" style="--pill-bg:rgba(205,228,248,0.20); --pill-bd:rgba(220,238,255,0.82); --pill-glow:rgba(200,226,255,0.28);"><span class="swatch" style="background:#DCEEFF; box-shadow:0 0 6px #DCEEFF;"></span>白</button>
-          <button class="mood-pill" data-mood="running" style="--pill-bg:rgba(28,240,255,0.20); --pill-bd:rgba(28,240,255,0.84); --pill-glow:rgba(28,240,255,0.32);"><span class="swatch" style="background:#1CF0FF; box-shadow:0 0 6px #1CF0FF;"></span>蓝</button>
-          <button class="mood-pill" data-mood="waiting_user" style="--pill-bg:rgba(255,180,36,0.22); --pill-bd:rgba(255,188,56,0.86); --pill-glow:rgba(255,180,36,0.32);"><span class="swatch" style="background:#FFB424; box-shadow:0 0 6px #FFB424;"></span>黄</button>
-          <button class="mood-pill" data-mood="completed_unread" style="--pill-bg:rgba(44,245,158,0.20); --pill-bd:rgba(44,245,158,0.84); --pill-glow:rgba(44,245,158,0.32);"><span class="swatch" style="background:#2CF59E; box-shadow:0 0 6px #2CF59E;"></span>绿</button>
-          <button class="mood-pill" data-mood="failed" style="--pill-bg:rgba(255,72,92,0.22); --pill-bd:rgba(255,82,102,0.86); --pill-glow:rgba(255,72,92,0.32);"><span class="swatch" style="background:#FF485C; box-shadow:0 0 6px #FF485C;"></span>红</button>
         </div>
       </div>
       <div class="modal-row">
@@ -1250,22 +1233,22 @@
       </div>
       <div class="modal-row">
         <span>眼睛大小 (<b id="mobScaleVal">1.0</b>)</span>
-        <input type="range" id="mobEyeScale" min="0.65" max="1.35" step="0.01" />
+        <input type="range" id="mobEyeScale" min="0.65" max="1.35" step="0.05" />
       </div>
       <div class="modal-row">
-        <span>OLED 亮度 (<b id="mobBrightVal">78%</b>)</span>
-        <input type="range" id="mobBright" min="0.3" max="1.0" step="0.01" />
+        <span>OLED 亮度 (<b id="mobBrightVal">100%</b>)</span>
+        <input type="range" id="mobBright" min="0.3" max="1.0" step="0.05" />
       </div>
       <div class="modal-row">
         <span>空闲时显示微弱时钟</span>
         <button class="btn" id="mobClockToggle">开</button>
       </div>
-      <div class="modal-row" id="mobFullscreenRow">
+      <div class="modal-row">
         <span>全屏 / 防息屏</span>
         <button class="btn active" id="mobFullscreenBtn">进入全屏</button>
       </div>
       <div style="font-size:10px; color:rgba(255,255,255,0.45); line-height:1.4;">
-        单击大眼睛互动 · 单指长按 2 秒打开菜单切色与校准
+        单击互动 · 左右轻滑触发超频/无语彩蛋 · 单指长按 2 秒唤出校准
       </div>
     </div>
   </div>
@@ -1273,78 +1256,160 @@
   <script>
     (() => {
       const params = new URLSearchParams(location.search);
-      const isAppPreview = params.get("app_preview") === "1";
-      if (isAppPreview) document.body.classList.add("app-preview");
-      const isPreview = !isAppPreview && params.get("preview") === "1";
-      const isStandalone = isAppPreview || location.protocol === "file:" || params.get("standalone") === "1";
+      const isPreview = params.get("preview") === "1";
       if (isPreview) document.body.classList.add("preview-mode");
-
-      const VALID_MOODS = ["idle", "running", "waiting_user", "completed_unread", "failed"];
-      const MOOD_LABELS = {
-        auto: "跟随电脑",
-        idle: "白 · 待机",
-        running: "蓝 · 专注",
-        waiting_user: "黄 · 好奇",
-        completed_unread: "绿 · 开心",
-        failed: "红 · 警报",
-      };
 
       // ================= PERSISTED CONFIG =================
       const DEFAULT_CFG = {
         safeLeft: 28,    // % reserved on the left for Xiaomi 17 Pro Max dual camera lenses
         eyeScale: 1.0,
-        brightness: 0.78, // balanced vivid OLED brightness (~30% lower panel power than 100%)
+        brightness: 1.0,
         showClock: true,
         showCutout: true,
-        petMood: "idle", // standalone color/mood: idle(白) | running(蓝) | waiting_user(黄) | completed_unread(绿) | failed(红)
-        manualMood: "auto", // PC mode override: auto | one of VALID_MOODS
+        skin: "default",   // 当前皮肤 id（默认 = 机甲霓虹；"cat" = 粉紫兔猫）
       };
 
-      const nativeBridge = window.AndroidPetBridge || null;
-
-      function configPatch(input) {
-        const out = {};
-        if (!input || typeof input !== "object" || Array.isArray(input)) return out;
-        for (const [key, min, max] of [["safeLeft", 0, 42], ["eyeScale", .65, 1.35], ["brightness", .3, 1]]) {
-          if (Number.isFinite(input[key])) out[key] = Math.max(min, Math.min(max, input[key]));
-        }
-        for (const key of ["showClock", "showCutout"]) {
-          if (typeof input[key] === "boolean") out[key] = input[key];
-        }
-        if (VALID_MOODS.includes(input.petMood)) out.petMood = input.petMood;
-        if (input.manualMood === "auto" || VALID_MOODS.includes(input.manualMood)) out.manualMood = input.manualMood;
-        return out;
-      }
-
       let cfg = { ...DEFAULT_CFG };
-      if (!isAppPreview) try {
-        const saved = JSON.parse(localStorage.getItem("mi_rear_pet_cfg_v1") || "{}");
-        cfg = { ...DEFAULT_CFG, ...configPatch(saved) };
+      // 存储键 v2：v1 里可能存着 skin:"cat"（做插画皮肤时的临时默认），
+      // 会盖掉 DEFAULT_CFG 的新默认（机甲霓虹）。升到 v2 让新默认真正生效，
+      // 旧的校准值都一样是默认值，丢掉无影响。
+      const CFG_KEY = "mi_rear_pet_cfg_v2";
+      try {
+        const saved = JSON.parse(localStorage.getItem(CFG_KEY) || "{}");
+        cfg = { ...DEFAULT_CFG, ...saved };
       } catch (_) {}
-      if (nativeBridge) {
-        try {
-          const nativeCfgRaw = nativeBridge.getConfigJson?.();
-          if (nativeCfgRaw) {
-            cfg = { ...cfg, ...configPatch(JSON.parse(nativeCfgRaw)) };
-          }
-          const nativeMood = nativeBridge.getPetMood?.();
-          if (nativeMood && VALID_MOODS.includes(nativeMood)) {
-            cfg.petMood = nativeMood;
-          }
-        } catch (_) {}
-      }
-      if (!VALID_MOODS.includes(cfg.petMood)) cfg.petMood = "idle";
-      if (cfg.manualMood !== "auto" && !VALID_MOODS.includes(cfg.manualMood)) cfg.manualMood = "auto";
 
       function saveCfg() {
-        if (isAppPreview) return;
-        try { localStorage.setItem("mi_rear_pet_cfg_v1", JSON.stringify(cfg)); } catch (_) {}
-        if (nativeBridge) {
-          try {
-            nativeBridge.saveConfigJson?.(JSON.stringify(cfg));
-            nativeBridge.setPetMood?.(cfg.petMood);
-          } catch (_) {}
-        }
+        try { localStorage.setItem(CFG_KEY, JSON.stringify(cfg)); } catch (_) {}
+      }
+
+      // ================= SKIN SYSTEM =================
+      // 皮肤 = 桌宠在桌面/预览上的整套 UI（配色 + 眼形 + 动画个性）。
+      // default 皮肤 = 项目原有的机甲发光眼，配色沿用下方 COLORS。
+      // 后期新增皮肤：往 SKINS 里加一项 { id, name, colors, eye, ... } 即可，
+      // 渲染与预览会自动读取当前 cfg.skin 对应皮肤。
+      const SKINS = {
+        default: {
+          id: "default",
+          name: "默认皮肤",
+          desc: "默认皮肤：发光机甲眼 + 悬浮眉",
+          render: "vector",
+          eye: "mecha",     // 眼形风格：mecha = 现有 visor 眼
+          // 各状态配色（与 COLORS 一致，皮肤可各自覆盖）
+          colors: {
+            idle:             { r: 158, g: 196, b: 228 },
+            sleepy:           { r: 102, g: 136, b: 172 },
+            running:          { r: 28,  g: 240, b: 255 },
+            waiting_user:     { r: 255, g: 180, b: 36  },
+            completed_unread: { r: 44,  g: 245, b: 158 },
+            failed:           { r: 255, g: 72,  b: 92  },
+            petted:           { r: 80,  g: 248, b: 255 },
+          },
+        },
+        cat: {
+          id: "cat",
+          name: "粉紫兔猫",
+          desc: "粉紫兔耳猫插画皮肤：按状态切换手绘表情",
+          render: "sprite",
+          // 控制台预览贴图路径（URL 绝对路径，落到工程根的 assets/skin_cat）；
+          // 素材只在 assets/ 存一份，server.resolve_static() 负责把 /assets/* 映射过去。
+          // 缺图时预览自动回落矢量眼。
+          sprites: {
+            idle:             "/assets/skin_cat/idle.png",
+            running:          "/assets/skin_cat/running.png",
+            waiting_user:     "/assets/skin_cat/waiting_user.png",
+            completed_unread: "/assets/skin_cat/completed_unread.png",
+            failed:           "/assets/skin_cat/failed.png",
+            sleepy:           "/assets/skin_cat/sleepy.png",
+          },
+          // 帧动画：run/ 目录 12 帧四足真关节奔跑（小腿骨骼摆动 + 身体颠簸 + 眨眼）
+          // 帧文件都在 assets/skin_cat/run/ 下（网页与桌面共用同一份，不再各存一份）；
+          // 缺帧自动回落单图 + 程序化疾跑
+          animations: {
+            // 空闲：24 帧耳朵摆动（10fps × 24 = 2.4s 一轮），帧名是两位序号 idle_00…idle_23。
+            // 与 desktop 的 animations.idle 同源，只动耳朵、身体不动。
+            idle: { fps: 10, frames: Array.from({length:24}, (_,i) =>
+              `/assets/skin_cat/idle/idle_${String(i).padStart(2,"0")}.png?v=20261207b`) },
+            run: { fps: 10, frames: Array.from({length:12}, (_,i) =>
+              `/assets/skin_cat/run/run_${i}.png?v=20261203c`) },
+            // 注意补零：waiting_user / failed 的帧文件名是两位序号（_00…_11），
+            // run 是一位序号（_0…_11）。原先前两者按一位拼，12 帧全部 404，
+            // 预览只能回落到单张静图 —— 看起来就是「切过去和真机动画不一致」。
+            waiting_user: { fps: 9, frames: Array.from({length:12}, (_,i) =>
+              `/assets/skin_cat/waiting_user/waiting_user_${String(i).padStart(2,"0")}.png?v=20261204d`) },
+            completed_unread: { fps: 12, frames: (() => {
+              // 已完成：盘坐抱花篮撒花，只有 3 张姿势图（抱篮闭眼 / 扬手 / 抱篮睁眼）。
+              // 网页端没有真机那套 seq 机制，这里把序号表直接展开成 24 项的 URL 数组：
+              // 12fps × 24 步 = 2 秒一轮，节奏与 desktop 的 animations.seq 逐帧一致。
+              // 重复的 URL 由 getSpriteImg 缓存复用，不会重复下载。
+              const seq = [0, 2, 2, 0, 0].concat(Array(13).fill(1), Array(6).fill(0));
+              return seq.map((i) =>
+                `/assets/skin_cat/completed_unread/completed_unread_0${i}.png?v=20261204a`);
+            })() },
+            // failed 同样是两位序号（failed_00…failed_11），见上方 waiting_user 的说明。
+            failed: { fps: 7, frames: Array.from({length:12}, (_,i) =>
+              `/assets/skin_cat/failed/failed_${String(i).padStart(2,"0")}.png?v=20261204d`) },
+            // 困倦趴睡：24 帧呼吸（8fps × 24 = 3s 一轮），素材 sleepy/sleepy_00..23.png。
+            // 画布 408×256 与 idle 帧完全一致、角色宽度按 idle 口径对齐（392px），
+            // 所以「醒着 ↔ 睡着」切换不会有尺寸跳变；之前这里是单张 sleepy.png。
+            sleepy: { fps: 8, frames: Array.from({length:24}, (_,i) =>
+              `/assets/skin_cat/sleepy/sleepy_${String(i).padStart(2,"0")}.png?v=20261207c`) },
+          },
+          // 各状态配色与默认皮肤完全一致（青/琥珀/绿/红）；唯一差异只有图画。
+          colors: {
+            idle:             { r: 158, g: 196, b: 228 },
+            sleepy:           { r: 102, g: 136, b: 172 },
+            running:          { r: 28,  g: 240, b: 255 },
+            waiting_user:     { r: 255, g: 180, b: 36  },
+            completed_unread: { r: 44,  g: 245, b: 158 },
+            failed:           { r: 255, g: 72,  b: 92  },
+            petted:           { r: 80,  g: 248, b: 255 },
+          },
+        },
+      };
+
+      // 取当前皮肤（找不到则回落 default）
+      function activeSkin() {
+        return SKINS[cfg.skin] || SKINS.default;
+      }
+
+      // 联调/排查用：地址栏加 ?skin=cat 可临时指定皮肤，只影响本次打开，不写回 localStorage。
+      // 默认皮肤是「机甲霓虹」，要单看插画皮肤时不用来回点按钮。
+      const _skinOverride = params.get("skin");
+      if (_skinOverride && SKINS[_skinOverride]) cfg.skin = _skinOverride;
+
+      // 排查用：?diag=1 时把「当前状态 → 命中的动画 → 帧数 → 当前帧」上报到
+      // 后端 /api/client-log，用来核对预览与真机的 fps/帧序列是否一致。
+      // 截图方式在后台标签页会被浏览器的 RAF 节流干扰，日志更可靠；默认关闭，无性能影响。
+      const DIAG = params.get("diag") === "1";
+      let _diagAt = 0;
+      function reportDiag(payload) {
+        if (!DIAG) return;
+        const now = Date.now();
+        if (now - _diagAt < 400) return;   // 采样节流，别把日志刷爆
+        _diagAt = now;
+        try {
+          fetch("/api/client-log", {
+            method: "POST",
+            headers: { "Content-Type": "text/plain" },
+            body: JSON.stringify(payload),
+          });
+        } catch (_) {}
+      }
+
+      // sprite 皮肤：按路径加载并缓存 Image（缺图 → null，预览自动回落矢量眼）
+      const _spriteImgCache = {};
+      function getSpriteImg(url) {
+        if (!url) return null;
+        let e = _spriteImgCache[url];
+        if (e) return e.ok ? e.img : null;
+        const img = new Image();
+        e = { img, ok: false, tried: true };
+        img.onload = () => { e.ok = true; };
+        img.onerror = () => { e.ok = false; };
+        img.src = url;
+        _spriteImgCache[url] = e;
+        return null; // 首次返回 null，加载完成后下一帧生效
       }
 
       const stage = document.getElementById("stage");
@@ -1365,7 +1430,16 @@
         workbuddy: { label: "WorkBuddy" },
         cursor: { label: "Cursor" },
         gemini: { label: "Gemini" },
-        custom: { label: "Task" },
+        custom: { label: "Octop" },
+      };
+
+      // AI 名称 + 状态中文，例如 "WorkBuddy 运行中" / "Octop 待审批"
+      const STATE_LABEL = {
+        running: "运行中",
+        waiting_user: "待审批",
+        failed: "失败",
+        completed_unread: "已完成",
+        idle: "空闲",
       };
 
       const STATE_PRIORITY = {
@@ -1488,21 +1562,7 @@
       };
 
       function getActiveState() {
-        // The bundled page has no PC stream. Auto previews the connected idle state.
-        if (isAppPreview) {
-          return { hub_online: true, providers: {}, combined: cfg.manualMood === "auto" ? "idle" : cfg.manualMood };
-        }
-        if (isStandalone) {
-          return {
-            hub_online: true,
-            providers: {},
-            combined: VALID_MOODS.includes(cfg.petMood) ? cfg.petMood : "idle",
-          };
-        }
         if (simMode !== "live") return SIM_PRESETS[simMode] || liveData;
-        if (cfg.manualMood && cfg.manualMood !== "auto" && VALID_MOODS.includes(cfg.manualMood)) {
-          return { ...liveData, providers: {}, combined: cfg.manualMood };
-        }
         const nowPerf = performance.now();
         const mergedProviders = { ...(liveData.providers || {}) };
         let hasTransient = false;
@@ -1515,6 +1575,16 @@
           }
         }
         let combined = liveData.combined || "idle";
+        // 静默收敛：服务端 running 的 TTL 是 90 秒，会把「其实早就停了」的任务继续
+        // 挂在 running 上，网页于是要等 90+22≈112 秒才趴睡，而桌面端只用 22 秒。
+        // 服务端已经按同一条判据算出 silent（22 秒无任何 hook 事件 + 各 AI 仍 running），
+        // 这里直接采信，把 running 收敛成 idle，两边观感才一致。
+        if (liveData.silent && combined === "running") {
+          for (const p of Object.keys(mergedProviders)) {
+            if (mergedProviders[p] === "running") mergedProviders[p] = "idle";
+          }
+          combined = "idle";
+        }
         // Briefly celebrate a freshly completed task (unless waiting_user requires urgent attention!)
         if (nowPerf < celebrateBurstUntil && combined !== "waiting_user") {
           combined = "completed_unread";
@@ -1525,58 +1595,11 @@
       }
 
       // ================= APPLY LAYOUT & CONTROLS =================
-      function updateMoodPickerUi() {
-        const activeMood = isStandalone ? cfg.petMood : (cfg.manualMood || "auto");
-        const autoBtn = document.getElementById("mobMoodAuto");
-        if (autoBtn) autoBtn.style.display = isStandalone ? "none" : "flex";
-        const fsRow = document.getElementById("mobFullscreenRow");
-        if (fsRow) fsRow.style.display = (isStandalone || nativeBridge) ? "none" : "flex";
-        const hintEl = document.getElementById("mobMoodHint");
-        if (hintEl) hintEl.textContent = MOOD_LABELS[activeMood] || MOOD_LABELS.idle;
-        document.querySelectorAll("#mobMoodPills [data-mood]").forEach((btn) => {
-          btn.classList.toggle("active", btn.dataset.mood === activeMood);
-        });
-      }
-
-      function selectPetMood(mood) {
-        if (isStandalone) {
-          if (!VALID_MOODS.includes(mood)) return;
-          cfg.petMood = mood;
-        } else {
-          if (mood !== "auto" && !VALID_MOODS.includes(mood)) return;
-          cfg.manualMood = mood;
-        }
-        if (mood === "idle") {
-          idleStart = performance.now();
-        }
-        saveCfg();
-        updateMoodPickerUi();
-        renderBadges();
-      }
-      window.setStandaloneMood = (mood) => {
-        if (VALID_MOODS.includes(mood)) {
-          cfg.petMood = mood;
-          if (mood === "idle") idleStart = performance.now();
-          saveCfg();
-          updateMoodPickerUi();
-          renderBadges();
-        }
-      };
-
-      window.__applyAppConfig = (input) => {
-        const patch = configPatch(input);
-        if (patch.petMood === "idle" && cfg.petMood !== "idle") idleStart = performance.now();
-        Object.assign(cfg, patch);
-        // Native already persisted this change. Avoid echoing stale snapshots back.
-        if (!isAppPreview) try { localStorage.setItem("mi_rear_pet_cfg_v1", JSON.stringify(cfg)); } catch (_) {}
-        applyConfig();
-      };
-
       function applyConfig() {
         stage.style.left = `${cfg.safeLeft}%`;
         document.documentElement.style.setProperty("--safe-left", `${cfg.safeLeft}%`);
         document.documentElement.style.setProperty("--brightness", String(cfg.brightness));
-        cameraOverlay.classList.toggle("hidden-cutout", !isAppPreview && !cfg.showCutout);
+        cameraOverlay.classList.toggle("hidden-cutout", !cfg.showCutout);
 
         // Sync desktop UI
         const dSafe = document.getElementById("deskSafeLeft");
@@ -1599,22 +1622,14 @@
         document.getElementById("mobBright").value = cfg.brightness;
         document.getElementById("mobBrightVal").textContent = `${Math.round(cfg.brightness * 100)}%`;
         document.getElementById("mobClockToggle").textContent = cfg.showClock ? "开" : "关";
-        updateMoodPickerUi();
 
         resizeCanvas();
         renderBadges();
       }
 
       // ================= BADGE RENDERING (ONLY NON-IDLE AGENTS) =================
-      let petSuspended = false;
-      let petEcoBlack = false;
       let lastBadgeSignature = "";
       function renderBadges() {
-        if (petEcoBlack) {
-          badgeDock.style.opacity = "0";
-          idleClock.style.opacity = "0";
-          return;
-        }
         const st = getActiveState();
         const providers = st.providers || {};
         const entries = Object.entries(providers)
@@ -1640,59 +1655,40 @@
           const el = document.createElement("div");
           el.className = `badge state-${state}`;
           const name = PROVIDER_META[key].label;
+          const stateText = STATE_LABEL[state] || state;
 
           if (state === "completed_unread") {
-            el.innerHTML = `<span class="check">✓</span><span>${name}</span>`;
+            el.innerHTML = `<span class="check">✓</span><span>${name} ${stateText}</span>`;
           } else if (state === "waiting_user") {
-            el.innerHTML = `<span class="dot"></span><span>${name} ?</span>`;
+            el.innerHTML = `<span class="dot"></span><span>${name} ${stateText}</span>`;
           } else if (state === "failed") {
-            el.innerHTML = `<span class="dot"></span><span>${name} !</span>`;
+            el.innerHTML = `<span class="dot"></span><span>${name} ${stateText}</span>`;
           } else {
-            el.innerHTML = `<span class="dot"></span><span>${name}</span>`;
+            el.innerHTML = `<span class="dot"></span><span>${name} ${stateText}</span>`;
           }
           badgeDock.appendChild(el);
         }
       }
 
-      let lastClockText = "";
-      function updateClock(force = false) {
-        if (!force && (petSuspended || petEcoBlack)) return;
+      function updateClock() {
         const d = new Date();
         const hh = String(d.getHours()).padStart(2, "0");
         const mm = String(d.getMinutes()).padStart(2, "0");
-        const text = `${hh}:${mm}`;
-        if (text !== lastClockText) {
-          lastClockText = text;
-          idleClock.textContent = text;
-        }
+        idleClock.textContent = `${hh}:${mm}`;
       }
-      updateClock(true);
-      setInterval(() => updateClock(false), 15000);
+      updateClock();
+      setInterval(updateClock, 5000);
 
-      // ================= SSE CONNECTION (EXPONENTIAL BACKOFF) =================
-      const SSE_BACKOFF_MS = [2000, 4000, 8000, 15000, 30000];
+      // ================= SSE CONNECTION =================
       let eventSource = null;
       let reconnectTimer = null;
-      let sseRetryCount = 0;
 
-      function connectSSE(resetBackoff = false) {
-        if (isStandalone) {
-          connDot.classList.remove("offline");
-          connDot.style.display = "none";
-          return;
-        }
-        if (resetBackoff) sseRetryCount = 0;
-        clearTimeout(reconnectTimer);
-        reconnectTimer = null;
-        if (eventSource) {
-          try { eventSource.close(); } catch (_) {}
-          eventSource = null;
-        }
+      function connectSSE() {
+        if (eventSource) eventSource.close();
         eventSource = new EventSource(isPreview ? "/api/events?role=preview" : "/api/events?role=phone");
 
         eventSource.onopen = () => {
           sseConnected = true;
-          sseRetryCount = 0;
           connDot.classList.remove("offline");
           updateBanner();
         };
@@ -1705,9 +1701,6 @@
             renderBadges();
             updateBanner();
             if (isPreview) updatePhoneConnIndicator(payload.connected_phones || 0);
-            if (!petSuspended && !petEcoBlack) {
-              scheduleNextFrame(0);
-            }
           } catch (_) {}
         };
 
@@ -1715,24 +1708,11 @@
           sseConnected = false;
           connDot.classList.add("offline");
           updateBanner();
-          if (eventSource) {
-            try { eventSource.close(); } catch (_) {}
-            eventSource = null;
-          }
-          const delay = SSE_BACKOFF_MS[Math.min(sseRetryCount, SSE_BACKOFF_MS.length - 1)];
-          sseRetryCount = Math.min(sseRetryCount + 1, SSE_BACKOFF_MS.length - 1);
+          eventSource.close();
           clearTimeout(reconnectTimer);
-          reconnectTimer = setTimeout(() => connectSSE(false), delay);
+          reconnectTimer = setTimeout(connectSSE, 2000);
         };
       }
-
-      function reconnectSSEIfNeeded() {
-        if (!isStandalone && !sseConnected) {
-          connectSSE(true);
-        }
-      }
-
-      window.addEventListener("online", reconnectSSEIfNeeded);
 
       function updateBanner() {
         if (!liveBanner) return;
@@ -1744,9 +1724,11 @@
           liveBanner.textContent = "等待连接本机本地服务...";
           return;
         }
-        const activeList = Object.entries(liveData.providers || {})
+        // 用 getActiveState() 而不是 liveData：静默收敛后猫已经趴睡，
+        // banner 不能还在写「运行中」，否则看起来像判定失灵。
+        const activeList = Object.entries(getActiveState().providers || {})
           .filter(([, v]) => v !== "idle")
-          .map(([k, v]) => `${PROVIDER_META[k]?.label || k}: ${v}`);
+          .map(([k, v]) => `${PROVIDER_META[k]?.label || k} ${STATE_LABEL[v] || v}`);
         liveBanner.textContent = activeList.length
           ? `实时同步中 · ${activeList.join(" / ")}`
           : "实时同步中 · 所有 AI 助手当前空闲";
@@ -1755,159 +1737,41 @@
       connectSSE();
 
       // ================= WAKE LOCK & FULLSCREEN =================
-      // In native Android app (nativeBridge present), Android manages wake locks & eco-sleep natively.
-      // Never request Chromium's navigator.wakeLock there or it can block Display-1 eco-sleep!
       let wakeLock = null;
       async function requestWakeLock() {
-        if (nativeBridge) return;
         try {
           if ("wakeLock" in navigator) {
             wakeLock = await navigator.wakeLock.request("screen");
           }
         } catch (_) {}
       }
-      if (!nativeBridge) {
-        document.addEventListener("visibilitychange", () => {
-          if (document.visibilityState === "visible") requestWakeLock();
-        });
-        requestWakeLock();
-      }
+      document.addEventListener("visibilitychange", () => {
+        if (document.visibilityState === "visible") requestWakeLock();
+      });
+      requestWakeLock();
 
-      // ================= EXPRESSIVE BIG-EYES ENGINE (ULTRA-LOW-POWER ADAPTIVE FPS) =================
+      // ================= EXPRESSIVE BIG-EYES ENGINE (SPRING + PERSONALITY) =================
       let cw = 300, ch = 200, dpr = 1;
-      let hasRenderedFrame = false;
-      let loopTimerId = null;
-      let loopRafId = null;
-      let lastShiftAt = 0;
-
-      function clearLoopHandles() {
-        if (loopTimerId !== null) {
-          clearTimeout(loopTimerId);
-          loopTimerId = null;
-        }
-        if (loopRafId !== null) {
-          cancelAnimationFrame(loopRafId);
-          loopRafId = null;
-        }
-      }
-
-      function paintPureBlack() {
-        ctx.fillStyle = "#000000";
-        ctx.fillRect(0, 0, cw, ch);
-      }
-
-      function scheduleNextFrame(delayMs) {
-        clearLoopHandles();
-        if (petSuspended || petEcoBlack) return;
-        if (delayMs <= 20) {
-          loopRafId = requestAnimationFrame(tick);
-        } else {
-          loopTimerId = setTimeout(() => {
-            loopTimerId = null;
-            if (!petSuspended && !petEcoBlack) {
-              loopRafId = requestAnimationFrame(tick);
-            }
-          }, delayMs);
-        }
-      }
-
-      function resumeRenderLoop() {
-        if (petSuspended || petEcoBlack) return;
-        updateClock(true);
-        lastTs = performance.now();
-        scheduleNextFrame(0);
-      }
-
-      window.setPetSuspended = (flag) => {
-        const next = Boolean(flag);
-        if (petSuspended === next) return;
-        petSuspended = next;
-        if (petSuspended) {
-          // Never leave the canvas completely blank if suspended before Frame 0 rendered
-          if (hasRenderedFrame) {
-            clearLoopHandles();
-          }
-        } else {
-          resumeRenderLoop();
-          reconnectSSEIfNeeded();
-        }
-      };
-
-      window.setPetEcoBlack = (flag) => {
-        const next = Boolean(flag);
-        if (petEcoBlack === next) return;
-        petEcoBlack = next;
-        if (petEcoBlack) {
-          clearLoopHandles();
-          paintPureBlack();
-          idleClock.style.opacity = "0";
-          badgeDock.style.opacity = "0";
-        } else {
-          lastBadgeSignature = "";
-          renderBadges();
-          resumeRenderLoop();
-          reconnectSSEIfNeeded();
-        }
-      };
-
-      let rearRotDeltaDeg = null; // null = auto detect portrait; otherwise 0 | -90 | 90 | 180 from native Display rotation
-
-      function getEffectiveRearRotDeg() {
-        if (isPreview) return 0;
-        if (!isStandalone && !nativeBridge) return 0;
-        if (rearRotDeltaDeg !== null) return rearRotDeltaDeg;
-        return window.innerHeight > window.innerWidth ? -90 : 0;
-      }
-
-      function applyRearRotationClass() {
-        const deg = getEffectiveRearRotDeg();
-        document.body.classList.toggle("rear-rot-m90", deg === -90);
-        document.body.classList.toggle("rear-rot-p90", deg === 90);
-        document.body.classList.toggle("rear-rot-180", deg === 180);
-      }
-
-      window.setRearRotationDelta = (deg) => {
-        const norm = (deg === -90 || deg === 90 || deg === 180 || deg === 0) ? deg : 0;
-        if (rearRotDeltaDeg === norm) return;
-        rearRotDeltaDeg = norm;
-        resizeCanvas();
-      };
-
       function resizeCanvas() {
-        applyRearRotationClass();
         const rect = stage.getBoundingClientRect();
-        // Use clientWidth/clientHeight so rotated CSS fallback keeps true upright layout dimensions
-        const layoutW = stage.clientWidth || rect.width;
-        const layoutH = stage.clientHeight || rect.height;
-        // Cap DPR to 1.25 on compact rear screen (4x lower GPU fill rate vs 2.5x, zero visible loss)
-        const isCompactRear = !isPreview && (isStandalone || Boolean(nativeBridge) || Math.min(window.innerWidth, window.innerHeight) <= 650);
-        const maxDpr = isCompactRear ? 1.25 : 2.0;
-        dpr = Math.min(window.devicePixelRatio || 1, maxDpr);
-        cw = Math.max(100, layoutW);
-        ch = Math.max(100, layoutH);
-        // Assigning either dimension clears the canvas, even when unchanged.
-        const width = Math.round(cw * dpr);
-        const height = Math.round(ch * dpr);
-        if (canvas.width !== width) canvas.width = width;
-        if (canvas.height !== height) canvas.height = height;
+        dpr = Math.min(window.devicePixelRatio || 1, 2.5);
+        cw = Math.max(100, rect.width);
+        ch = Math.max(100, rect.height);
+        canvas.width = Math.round(cw * dpr);
+        canvas.height = Math.round(ch * dpr);
         ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       }
       window.addEventListener("resize", resizeCanvas);
 
-      // Fixed-substep 2nd-order damped spring (100% stable at any adaptive FPS from 5 FPS to 120 FPS)
+      // 2nd-order damped spring for organic Pixar / EMO motion with natural overshoot
       function makeSpring(val = 0, stiffness = 170, damping = 16) {
         return { v: val, vel: 0, target: val, k: stiffness, d: damping };
       }
       function stepSpring(s, dt) {
-        const steps = Math.max(1, Math.min(8, Math.ceil(dt / 0.016)));
-        const h = dt / steps;
-        const decay = Math.exp(-s.d * h);
-        for (let i = 0; i < steps; i++) {
-          const force = (s.target - s.v) * s.k;
-          s.vel += force * h;
-          s.vel *= decay;
-          s.v += s.vel * h;
-        }
+        const force = (s.target - s.v) * s.k;
+        s.vel += force * dt;
+        s.vel *= Math.exp(-s.d * dt);
+        s.v += s.vel * dt;
         return s.v;
       }
 
@@ -1987,106 +1851,61 @@
       }
 
       // Single-tap & horizontal swipe trigger state-aware interactions (avoids HyperOS double-tap!)
-      // Deliberate 1.8s single-finger long-press opens camera-safe menu & color switcher on phone (prevents pocket mistouch).
-      const LONG_PRESS_MS = 1800;
+      // Deliberate 2.2s single-finger long-press opens camera-safe calibration drawer on phone (prevents pocket mistouch).
       let pressTimer = null;
-      let pressStartAt = 0;
-      let pressCanvasX = 0, pressCanvasY = 0;
       let longPressed = false;
-      let multiTouchGesture = false;
       let downX = 0, downY = 0;
       const activePointers = new Set();
 
-      function clearPressHold() {
-        clearTimeout(pressTimer);
-        pressTimer = null;
-        pressStartAt = 0;
-      }
-
-      function getCanvasPoint(e) {
-        const rect = canvas.getBoundingClientRect();
-        const deg = getEffectiveRearRotDeg();
-        if (deg === -90) return { x: rect.bottom - e.clientY, y: e.clientX - rect.left };
-        if (deg === 90) return { x: e.clientY - rect.top, y: rect.right - e.clientX };
-        if (deg === 180) return { x: rect.right - e.clientX, y: rect.bottom - e.clientY };
-        return { x: e.clientX - rect.left, y: e.clientY - rect.top };
-      }
-
       canvas.addEventListener("pointerdown", (e) => {
-        if (petSuspended || petEcoBlack) {
-          if (nativeBridge) {
-            // Let native Android reconcile real Display-1 power state & eco-sleep
-            try { nativeBridge.onUserTouchWake?.(); } catch (_) {}
-            if (petSuspended) return;
-          } else {
-            petSuspended = false;
-            petEcoBlack = false;
-            lastBadgeSignature = "";
-            renderBadges();
-            resumeRenderLoop();
-            reconnectSSEIfNeeded();
-          }
-        }
-        if (activePointers.size === 0) {
-          multiTouchGesture = false;
-        }
         activePointers.add(e.pointerId);
         if (activePointers.size > 1) {
-          multiTouchGesture = true;
-          clearPressHold();
+          clearTimeout(pressTimer);
+          pressTimer = null;
           return;
         }
         longPressed = false;
         downX = e.clientX;
         downY = e.clientY;
-        const pt = getCanvasPoint(e);
-        pressCanvasX = pt.x;
-        pressCanvasY = pt.y;
         requestWakeLock();
-        if (!isPreview && !isAppPreview) {
-          clearPressHold();
-          pressStartAt = performance.now();
+        if (!isPreview) {
+          clearTimeout(pressTimer);
           pressTimer = setTimeout(() => {
-            if (activePointers.size === 1 && !multiTouchGesture) {
+            if (activePointers.size === 1) {
               longPressed = true;
-              pressStartAt = 0;
-              pressTimer = null;
               openSettingsModal();
             }
-          }, LONG_PRESS_MS);
+          }, 2200);
         }
       });
 
       canvas.addEventListener("pointermove", (e) => {
         if (Math.hypot(e.clientX - downX, e.clientY - downY) > 12) {
-          clearPressHold();
+          clearTimeout(pressTimer);
+          pressTimer = null;
         }
       });
 
       canvas.addEventListener("pointercancel", (e) => {
         activePointers.delete(e.pointerId);
-        if (activePointers.size === 0) {
-          multiTouchGesture = false;
-        }
-        clearPressHold();
+        clearTimeout(pressTimer);
+        pressTimer = null;
       });
 
       canvas.addEventListener("pointerup", (e) => {
         activePointers.delete(e.pointerId);
-        clearPressHold();
-        const suppressTap = longPressed || multiTouchGesture;
-        if (activePointers.size === 0) {
-          multiTouchGesture = false;
-        }
-        if (!suppressTap && !petSuspended) {
-          const pt = getCanvasPoint(e);
-          const deg = getEffectiveRearRotDeg();
-          const isSwipe = (deg === -90 || deg === 90)
-            ? Math.abs(e.clientY - downY) > 28
-            : Math.abs(e.clientX - downX) > 28;
-          triggerTapInteraction(pt.x, pt.y, isSwipe);
+        clearTimeout(pressTimer);
+        pressTimer = null;
+        if (!longPressed) {
+          const rect = canvas.getBoundingClientRect();
+          const px = e.clientX - rect.left;
+          const py = e.clientY - rect.top;
+          const isSwipe = Math.abs(e.clientX - downX) > 28;
+          triggerTapInteraction(px, py, isSwipe);
         }
       });
+
+      canvas.addEventListener("pointercancel", () => clearTimeout(pressTimer));
 
       function triggerTapInteraction(px, py, isSwipe = false) {
         const now = performance.now();
@@ -2288,7 +2107,10 @@
         const rightR = isLeft ? innerR : outerR;
         const midR = (innerR + outerR) * 0.52;
 
-        // Zero-shadowBlur ultra-fast translucent soft halo (8-10x faster on Adreno GPU!)
+        ctx.shadowColor = glowCss;
+        ctx.shadowBlur = 18;
+        ctx.fillStyle = browCss;
+
         ctx.beginPath();
         ctx.moveTo(-halfW, -leftR);
         ctx.quadraticCurveTo(0, arch - midR, halfW, -rightR);
@@ -2296,19 +2118,10 @@
         ctx.quadraticCurveTo(0, arch + midR, -halfW, leftR);
         ctx.arc(-halfW, 0, leftR, Math.PI / 2, -Math.PI / 2);
         ctx.closePath();
-
-        ctx.strokeStyle = glowCss;
-        ctx.lineJoin = "round";
-        ctx.save();
-        ctx.globalAlpha = Math.max(0, Math.min(1, alpha)) * 0.22;
-        ctx.lineWidth = Math.max(6, thickness * 0.65);
-        ctx.stroke();
-        ctx.restore();
-
-        ctx.fillStyle = browCss;
         ctx.fill();
 
         // Crisp bright specular ridge along upper edge
+        ctx.shadowBlur = 0;
         ctx.lineCap = "round";
         ctx.lineWidth = Math.max(2, thickness * 0.18);
         ctx.strokeStyle = "rgba(255, 255, 255, 0.38)";
@@ -2337,6 +2150,10 @@
           const botY = h * 0.26;
           const innerPeak = -h * 0.04;
 
+          ctx.shadowColor = glowCss;
+          ctx.shadowBlur = 28;
+          ctx.fillStyle = colorCss;
+
           ctx.beginPath();
           // Thick sculptural upward crescent with rounded tips
           ctx.moveTo(-cw2, botY);
@@ -2345,25 +2162,12 @@
           ctx.quadraticCurveTo(0, innerPeak, -cw2 * 0.72, botY + h * 0.04);
           ctx.quadraticCurveTo(-cw2 * 0.92, botY + h * 0.14, -cw2, botY);
           ctx.closePath();
-
-          // Fast dual-pass soft glow halo (no GPU shadowBlur!)
-          ctx.save();
-          ctx.strokeStyle = glowCss;
-          ctx.lineJoin = "round";
-          ctx.globalAlpha = 0.16;
-          ctx.lineWidth = Math.max(10, h * 0.16);
-          ctx.stroke();
-          ctx.globalAlpha = 0.28;
-          ctx.lineWidth = Math.max(4, h * 0.07);
-          ctx.stroke();
-          ctx.restore();
-
-          ctx.fillStyle = colorCss;
           ctx.fill();
 
           // Clip inner scanlines + glossy highlight onto filled crescent
           ctx.save();
           ctx.clip();
+          ctx.shadowBlur = 0;
 
           ctx.fillStyle = "rgba(0, 0, 0, 0.075)";
           const step = Math.max(4, Math.round(h / 16));
@@ -2393,19 +2197,8 @@
         const x = -effW / 2;
         const y = -effH / 2 + (h - effH) * 0.14;
 
-        // Fast dual-pass outer soft glow halo (replaces heavy GPU shadowBlur=26!)
-        ctx.save();
-        ctx.fillStyle = glowCss;
-        ctx.globalAlpha = 0.11;
-        ctx.beginPath();
-        ctx.roundRect(x - 8, y - 8, effW + 16, effH + 16, radius + 8);
-        ctx.fill();
-        ctx.globalAlpha = 0.22;
-        ctx.beginPath();
-        ctx.roundRect(x - 3.5, y - 3.5, effW + 7, effH + 7, radius + 3.5);
-        ctx.fill();
-        ctx.restore();
-
+        ctx.shadowColor = glowCss;
+        ctx.shadowBlur = 26;
         ctx.fillStyle = colorCss;
 
         // Occasional horizontal cyber glitch slice in failed mode
@@ -2440,6 +2233,7 @@
         ctx.beginPath();
         ctx.roundRect(x, y, effW, effH, radius);
         ctx.clip();
+        ctx.shadowBlur = 0;
 
         // Subtle inner iris depth tracking gaze
         const px = gazeX * 0.45;
@@ -2497,32 +2291,37 @@
         ctx.restore();
       }
 
+      // 兜底：tick 里任何一帧抛异常都不应该让整条渲染循环停摆
+      // （之前贴图分支的 return 就是这么把预览冻在一帧上的）。
       function tick(now) {
-        loopRafId = null;
-        if (petEcoBlack) {
-          paintPureBlack();
-          return;
+        try {
+          tickBody(now);
+        } catch (e) {
+          console.error("[pet] frame error", e);
+          requestAnimationFrame(tick);
         }
-        if (petSuspended && hasRenderedFrame) {
-          return;
-        }
-        hasRenderedFrame = true;
-        const dt = Math.min(0.08, Math.max(0.001, (now - lastTs) / 1000));
+      }
+
+      function tickBody(now) {
+        const dt = Math.min(0.05, Math.max(0.001, (now - lastTs) / 1000));
         lastTs = now;
         const t = now * 0.001;
 
         const st = getActiveState();
         const combined = st.combined || "idle";
-        const hasBadges = !isStandalone && Object.entries(st.providers || {}).some(([k, v]) => PROVIDER_META[k] && v && v !== "idle");
-        if (!isStandalone) {
-          renderBadges();
-        }
+        const hasBadges = Object.entries(st.providers || {}).some(([k, v]) => PROVIDER_META[k] && v && v !== "idle");
+        // Refresh badges automatically when transient completion badges expire
+        renderBadges();
 
         // React lively on state transitions!
         if (combined !== prevCombined) {
           prevCombined = combined;
           if (combined === "idle") {
-            idleStart = now;
+            // 静默收敛出来的 idle 不能从「现在」开始计时：那一刻其实已经静了 22 秒，
+            // 再从 0 数就要白等一轮才趴睡。用服务端给的 silent_for 回拨到最后一次
+            // 事件的时刻，和桌面端（idle_start 对齐 last_event_at）完全同步。
+            const silentFor = Number(st.silent_for || 0);
+            idleStart = silentFor > 0 ? now - silentFor * 1000 : now;
             idleBeat = "center";
             anim.bounceY.vel += 40;
           } else if (combined === "running") {
@@ -2562,13 +2361,10 @@
         const isSleepy = !isReacting && combined === "idle" && (now - idleStart > 22000);
         const mood = isSleepy ? "sleepy" : combined;
 
-        // Smooth OLED Pixel Shift (±3.5px over ~4 minutes), updated every 12s to avoid per-frame DOM dirtying
-        if (now - lastShiftAt > 12000) {
-          lastShiftAt = now;
-          const shiftX = Math.sin(now * 0.000028) * 3.5;
-          const shiftY = Math.cos(now * 0.000021) * 3.0;
-          stage.style.transform = `translate3d(${shiftX.toFixed(1)}px, ${shiftY.toFixed(1)}px, 0)`;
-        }
+        // Smooth OLED Pixel Shift (±3.5px over ~4 minutes)
+        const shiftX = Math.sin(now * 0.000028) * 3.5;
+        const shiftY = Math.cos(now * 0.000021) * 3.0;
+        stage.style.transform = `translate3d(${shiftX.toFixed(2)}px, ${shiftY.toFixed(2)}px, 0)`;
 
         // Natural blinking with cute micro-squash
         if (now >= nextBlinkAt && blinkPhase === 0 && mood !== "completed_unread" && !isReacting && mood !== "failed") {
@@ -2981,7 +2777,9 @@
         // Step springs & smooth scalar properties
         const k = 1 - Math.exp(-dt * 12.0);
         const ck = 1 - Math.exp(-dt * 7.5);
-        const col = colOverride || COLORS[mood] || COLORS.idle;
+        // 皮肤配色优先；皮肤缺该状态时回落全局 COLORS。
+        const skinPal = activeSkin().colors || COLORS;
+        const col = colOverride || skinPal[mood] || COLORS[mood] || COLORS.idle;
 
         anim.r = lerp(anim.r, col.r, ck);
         anim.g = lerp(anim.g, col.g, ck);
@@ -3045,6 +2843,106 @@
         ctx.fillStyle = aura;
         ctx.fillRect(0, 0, cw, ch);
 
+        // ---- sprite 皮肤（粉紫兔猫等）：贴手绘表情图 + 复用弹跳/歪头动画 ----
+        // 贴图未加载/缺图时不当场退出，继续走矢量眼预览，永不空白。
+        const _skin = activeSkin();
+        // 是否已经用贴图角色画完。贴图分支原本是直接 `return;` 跳过矢量眼，
+        // 但这段绘图代码是内联在 tick() 里的：return 会把整条渲染循环退出，
+        // 于是贴图皮肤下预览只出一帧就永久冻结（矢量皮肤不走这条路，所以正常）。
+        // 正确做法是置这个标志，让后面的矢量脸跳过、而粒子和下一帧调度照常执行。
+        let _spriteDrawn = false;
+        if (_skin.render === "sprite" && _skin.sprites) {
+          // 奔跑帧动画：animations.run 有可用帧 → 按 fps 轮播（程序化疾跑律动）
+          let _sp = null, _runAnim = false, _runTilt = 0, _runDx = 0;
+          // 帧动画：先看该状态自己的 animations，没有才借用 run 的帧。
+          // 这里只允许 running 借用 —— idle 以前也借了 run，结果空闲时预览里
+          // 一直是一只趴在键盘上敲字的猫，和真机的 idle.png（趴着打盹）完全不是一回事。
+          const _animCfg = _skin.animations?.[mood]
+            || (mood === "running" ? _skin.animations?.run : null);
+          // 帧序列预加载。getSpriteImg 首次调用只发起加载、当帧返回 null，
+          // 所以第一帧必然拿到空数组；原写法只在 `_framesReady === undefined` 时算一次，
+          // 就把空数组永久缓存下来了 → 12 帧动画一帧都不播，预览里只有单张静图，
+          // 和真机（按 fps 轮播）对不上。改成没凑齐就每帧重试（getSpriteImg 内部有缓存，重试很廉价）。
+          if (_animCfg && _animCfg.frames) {
+            const ready = _animCfg._framesReady;
+            if (!ready || ready.length < _animCfg.frames.length) {
+              _animCfg._framesReady = _animCfg.frames
+                .map((u) => getSpriteImg(u)).filter(Boolean);
+            }
+          }
+          const _animFrames = _animCfg?._framesReady || [];
+          // 诊断：命中哪个动画、期望几帧、实际就绪几帧、当前帧序号 —— 与真机逐项对表用
+          reportDiag({
+            t: "anim",
+            skin: cfg.skin,
+            mood,
+            animKey: _animCfg === _skin.animations?.run ? "run" : mood,
+            fps: _animCfg?.fps ?? null,
+            want: _animCfg?.frames?.length ?? 0,
+            got: _animFrames.length,
+            idx: _animFrames.length
+              ? Math.floor((Date.now() / 1000) * (_animCfg.fps || 10)) % _animFrames.length
+              : -1,
+          });
+          if (_animFrames.length) {
+            _runAnim = true;
+            const fps = _animCfg.fps || 10;
+            _sp = _animFrames[Math.floor((Date.now() / 1000) * fps) % _animFrames.length];
+            if (mood === "running") {
+                // 预览窗内疾驰折返 + 冲刺前倾（真机桌宠同款编排）
+                const rt = Date.now() / 1000;
+                _runDx = Math.sin(rt * (2 * Math.PI / 3.4)) * cw * 0.16;
+                _runTilt = Math.cos(rt * (2 * Math.PI / 3.4)) > 0 ? 0.12 : -0.12;
+              }
+            }
+          if (!_sp) _sp = getSpriteImg(_skin.sprites[mood]);
+          if (_sp && _sp.naturalWidth > 0) {
+            // 底部有状态条时必须给标签让位。原来固定 0.92 的比例 + 下移 0.06h，
+            // 贴图底边落在 97% 处，正好压住 bottom:8.5% 的状态条，
+            // 「WorkBuddy 运行中」被角色身体挡住看不清（状态源显示就是这么坏的）。
+            // 有状态条：收到 0.78 且不再下移，底边落在 ~79%，标签带上沿 ~87%，留 8% 净空。
+            const _fitK = hasBadges ? 0.78 : 0.92;
+            // 各状态贴图四周留白不同：waiting_user 的内容只占长边 0.851、
+            // completed_unread 0.841，而 idle/run/failed 都在 0.96 以上。
+            // 按长边归一化后角色在屏幕上宽度不齐，切过去猫会明显缩一圈 ——
+            // 这里按 0.96 的口径补回来，数值与 desktop 的 animations[...].fit 同源。
+            const _stateFit = { waiting_user: 1.13, completed_unread: 1.12 }[mood] || 1;
+            const _fit = minDim * _fitK * cfg.eyeScale * _stateFit;
+            const _ar = _sp.naturalWidth / _sp.naturalHeight;
+            let _dw = _fit, _dh = _fit;
+            if (_ar > 1) { _dw = _fit; _dh = _fit / _ar; }
+            else { _dh = _fit; _dw = _fit * _ar; }
+            ctx.save();
+            ctx.translate(centerX + _runDx, centerY + ch * (hasBadges ? 0 : 0.06));
+            ctx.rotate(hTilt + _runTilt);
+            ctx.scale(sX, sY);
+            if (isGlitching) ctx.translate((Math.random() - 0.5) * 5, 0);
+            // 疾跑速度线：角色身后三道渐隐横线（无帧素材依赖）
+            if (_runAnim && mood === "running") {
+              const rd = _runTilt > 0 ? 1 : -1;
+              ctx.save();
+              ctx.rotate(-hTilt - _runTilt);
+              for (let i = 0; i < 3; i++) {
+                const wl = _dw * (0.55 - i * 0.15) * (0.7 + 0.3 * Math.sin(t * 18 + i * 2.1));
+                const yy = -_dh * 0.18 + i * _dh * 0.17;
+                ctx.strokeStyle = `rgba(${cr}, ${cg}, ${cb}, ${0.5 - i * 0.13})`;
+                ctx.lineWidth = 3 - i * 0.7;
+                ctx.beginPath();
+                ctx.moveTo(-rd * _dw * 0.5, yy);
+                ctx.lineTo(-rd * (_dw * 0.5 + wl), yy);
+                ctx.stroke();
+              }
+              ctx.restore();
+            }
+            ctx.drawImage(_sp, -_dw / 2, -_dh / 2, _dw, _dh);
+            ctx.restore();
+            _spriteDrawn = true;   // 只跳过矢量脸，不退出 tick（原来的 return 会掐断整条渲染循环）
+          }
+        }
+
+        // 矢量脸/眉/眼：贴图已经画过就整段跳过
+        if (!_spriteDrawn) {
+
         // Whole-face head tilt + 3D perspective turn
         ctx.save();
         ctx.translate(centerX + gX, centerY + gY);
@@ -3107,13 +3005,16 @@
           ctx.scale(qScale, qScale);
           ctx.font = `700 ${Math.round(minDim * 0.16 * scale)}px -apple-system, sans-serif`;
           ctx.fillStyle = `rgba(${cr}, ${cg}, ${cb}, ${qAlpha.toFixed(2)})`;
+          ctx.shadowColor = glowCss;
+          ctx.shadowBlur = 16;
           ctx.fillText(sym, 0, 0);
           ctx.restore();
         }
 
         ctx.restore();
+        }  // end if (!_spriteDrawn)
 
-        // Render cyber tap ripples (no GPU shadowBlur)
+        // Render cyber tap ripples
         for (let i = ripples.length - 1; i >= 0; i--) {
           const rp = ripples[i];
           rp.r += (rp.maxR - rp.r) * (1 - Math.exp(-dt * 9.5));
@@ -3125,6 +3026,8 @@
           ctx.save();
           ctx.globalAlpha = Math.max(0, rp.life * 0.55);
           ctx.strokeStyle = rp.color || colorCss;
+          ctx.shadowColor = rp.color || glowCss;
+          ctx.shadowBlur = 12;
           ctx.lineWidth = 2;
           ctx.beginPath();
           ctx.arc(rp.x, rp.y, rp.r, 0, Math.PI * 2);
@@ -3132,7 +3035,7 @@
           ctx.restore();
         }
 
-        // Render particles (sparks, custom cyber glyphs, dots, sleepy Zs — no GPU shadowBlur)
+        // Render particles (sparks, custom cyber glyphs, dots, sleepy Zs)
         for (let i = particles.length - 1; i >= 0; i--) {
           const p = particles[i];
           p.vy += p.gravity * dt;
@@ -3146,6 +3049,8 @@
           ctx.save();
           ctx.globalAlpha = Math.max(0, Math.min(1, p.life));
           ctx.fillStyle = p.color || colorCss;
+          ctx.shadowColor = p.color || glowCss;
+          ctx.shadowBlur = 12;
           if (p.type === "text" && p.text) {
             ctx.font = `700 ${Math.round(p.size * 1.45)}px -apple-system, sans-serif`;
             ctx.fillText(p.text, p.x, p.y);
@@ -3163,38 +3068,7 @@
           ctx.restore();
         }
 
-        // Subtle circular hold progress ring when user long-presses to open menu (appears after 380ms)
-        if (pressTimer !== null && pressStartAt > 0) {
-          const heldMs = now - pressStartAt;
-          if (heldMs > 380) {
-            const prog = Math.max(0, Math.min(1, (heldMs - 380) / (LONG_PRESS_MS - 380)));
-            ctx.save();
-            ctx.strokeStyle = "rgba(255, 255, 255, 0.16)";
-            ctx.lineWidth = 3;
-            ctx.beginPath();
-            ctx.arc(pressCanvasX, pressCanvasY, 22, 0, Math.PI * 2);
-            ctx.stroke();
-
-            ctx.strokeStyle = colorCss;
-            ctx.lineCap = "round";
-            ctx.lineWidth = 3;
-            ctx.beginPath();
-            ctx.arc(pressCanvasX, pressCanvasY, 22, -Math.PI / 2, -Math.PI / 2 + prog * Math.PI * 2);
-            ctx.stroke();
-            ctx.restore();
-          }
-        }
-
-        // Adaptive low-power FPS scheduling (lets 120Hz LTPO screen drop refresh rate & cuts GPU/CPU ~80%)
-        let targetDelayMs = 42; // 24 FPS default for vivid moods
-        if (isReacting || blinkPhase > 0 || pressTimer !== null || ripples.length > 0 || particles.length > 0) {
-          targetDelayMs = 33; // 30 FPS snappy interaction
-        } else if (mood === "sleepy") {
-          targetDelayMs = 200; // 5 FPS ultra-low power rest
-        } else if (mood === "idle") {
-          targetDelayMs = 72; // 14 FPS calm breathing
-        }
-        scheduleNextFrame(targetDelayMs);
+        requestAnimationFrame(tick);
       }
 
       // ================= DESKTOP DOCK EVENTS =================
@@ -3207,6 +3081,41 @@
           updateBanner();
         });
       });
+
+      // ================= SKIN SELECTOR =================
+      // 依据 SKINS 注册表渲染皮肤按钮；点击切换 cfg.skin，立即作用到 #petCanvas 预览。
+      function renderSkinButtons() {
+        const row = document.getElementById("skinRow");
+        if (!row) return;
+        row.querySelectorAll("button[data-skin]").forEach((b) => b.remove());
+        Object.values(SKINS).forEach((skin) => {
+          const b = document.createElement("button");
+          b.className = "btn" + (cfg.skin === skin.id ? " active" : "");
+          b.dataset.skin = skin.id;
+          b.textContent = skin.name;
+          b.title = skin.desc || "";
+          b.addEventListener("click", () => selectSkin(skin.id));
+          // 插到"皮肤"标签之后
+          row.insertBefore(b, row.querySelector(".dock-label")?.nextSibling || null);
+        });
+      }
+
+      function selectSkin(id) {
+        if (!SKINS[id]) return;
+        cfg.skin = id;
+        saveCfg();
+        renderSkinButtons();
+        // 预览即时刷新：动画帧会在下一 tick 用新皮肤配色；强制重绘一次避免等待
+        if (typeof applyConfig === "function") { try { applyConfig(); } catch (_) {} }
+        // 同步到桌面桌宠：写 octopet_desktop.cfg，桌宠每秒轮询热加载，无需重启
+        fetch("/api/skin", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ skin: id }),
+        }).catch(() => {});
+      }
+
+      renderSkinButtons();
 
       document.getElementById("deskSafeLeft")?.addEventListener("input", (e) => {
         cfg.safeLeft = Number(e.target.value);
@@ -3232,6 +3141,7 @@
         cfg = { ...DEFAULT_CFG };
         saveCfg();
         applyConfig();
+        if (typeof renderSkinButtons === "function") renderSkinButtons();
       }
 
       document.getElementById("deskCutoutToggle")?.addEventListener("click", () => {
@@ -3243,17 +3153,12 @@
 
       // ================= PHONE SETTINGS MODAL EVENTS =================
       const modal = document.getElementById("settingsModal");
-      function openSettingsModal() { if (!isAppPreview) modal.classList.add("open"); }
+      function openSettingsModal() { modal.classList.add("open"); }
       function closeSettingsModal() { modal.classList.remove("open"); }
 
       document.getElementById("closeModalBtn").addEventListener("click", closeSettingsModal);
       document.getElementById("mobResetBtn").addEventListener("click", resetCfgToDefaults);
       modal.addEventListener("click", (e) => { if (e.target === modal) closeSettingsModal(); });
-      document.querySelectorAll("#mobMoodPills [data-mood]").forEach((btn) => {
-        btn.addEventListener("click", () => {
-          selectPetMood(btn.dataset.mood);
-        });
-      });
 
       // Double-tap top-right corner to open calibration on phone
       let lastCornerTap = 0;
@@ -3294,14 +3199,6 @@
       });
 
       // ================= 1-CLICK SETUP CONSOLE LOGIC (DESKTOP PREVIEW) =================
-      const ADMIN_TOKEN = document.querySelector('meta[name="mi-admin-token"]')?.getAttribute("content") || "";
-
-      function adminHeaders() {
-        const h = { "Content-Type": "application/json" };
-        if (ADMIN_TOKEN) h["X-Mi-Admin-Token"] = ADMIN_TOKEN;
-        return h;
-      }
-
       function showConsoleToast(msg, isError = false) {
         const el = document.getElementById("consoleToast");
         if (!el) return;
@@ -3418,12 +3315,6 @@
           const lanEl = document.getElementById("lanUrlText");
           if (lanEl) lanEl.textContent = qrState.lanUrl;
 
-          const webhookEl = document.getElementById("webhookCmdText");
-          if (webhookEl) {
-            const activePort = info.port || location.port || 8765;
-            webhookEl.textContent = `curl -X POST http://127.0.0.1:${activePort}/api/event -H "Content-Type: application/json" -d '{"provider":"custom","state":"running"}'`;
-          }
-
           renderActiveQr();
           updatePhoneConnIndicator(info.connected_phones || 0);
         } catch (_) {}
@@ -3456,7 +3347,14 @@
                 actionHtml = `<button class="btn" disabled style="opacity:0.38; cursor:not-allowed;">未安装</button>`;
               }
             } else {
-              actionHtml = `<span class="mini-tag">插件导入</span>`;
+              // 非 auto agent（插件导入型，如 Octop）：检测到但未导入时给一键导入按钮
+              if (a.installed) {
+                actionHtml = `<button class="btn mint" data-agent-action="remove" data-agent-id="${a.id}">已接入 · 卸载</button>`;
+              } else if (a.detected) {
+                actionHtml = `<button class="btn active" data-agent-action="install" data-agent-id="${a.id}">一键导入</button>`;
+              } else {
+                actionHtml = `<button class="btn" disabled style="opacity:0.38; cursor:not-allowed;">未安装</button>`;
+              }
             }
             if (!a.detected && !a.installed) row.style.opacity = "0.72";
             row.innerHTML = `
@@ -3479,7 +3377,7 @@
               try {
                 const resp = await fetch(`/api/agents/${act}`, {
                   method: "POST",
-                  headers: adminHeaders(),
+                  headers: { "Content-Type": "application/json" },
                   body: JSON.stringify({ agent: agentId }),
                 });
                 const res = await resp.json();
@@ -3488,7 +3386,7 @@
                     res.next_step ||
                       (act === "install"
                         ? `已成功接入 ${agentId}（原配置已自动备份，重启软件后生效）`
-                        : `已安全卸载 ${agentId} 的背屏钩子`)
+                        : `已安全卸载 ${agentId} 的状态同步配置`)
                   );
                 } else {
                   showConsoleToast(`操作失败: ${res.error || "未知错误"}`, true);
@@ -3504,19 +3402,45 @@
         }
       }
 
+      async function loadLaunchConfig() {
+        const sel = document.getElementById("defaultAppSelect");
+        if (!sel) return;
+        try {
+          const r = await fetch("/api/launch-config");
+          const data = await r.json();
+          sel.value = (data.config || {}).default_app || "";
+        } catch (err) {
+          showConsoleToast("无法读取默认软件设置", true);
+        }
+      }
+
+      async function saveLaunchConfig() {
+        const sel = document.getElementById("defaultAppSelect");
+        if (!sel) return;
+        try {
+          const resp = await fetch("/api/launch-config", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ default_app: sel.value }),
+          });
+          const res = await resp.json();
+          showConsoleToast(res.ok ? "默认软件已保存，桌宠双击即时生效" : `保存失败: ${res.error || "未知错误"}`, !res.ok);
+        } catch (err) {
+          showConsoleToast(`保存失败: ${err}`, true);
+        }
+      }
+
       if (isPreview) {
+        document.getElementById("saveLaunchConfigBtn")?.addEventListener("click", saveLaunchConfig);
         document.querySelectorAll("[data-qr-tab]").forEach((btn) => {
           btn.addEventListener("click", () => {
             qrState.tab = btn.dataset.qrTab;
             renderActiveQr();
           });
         });
-        const initWebhookEl = document.getElementById("webhookCmdText");
-        if (initWebhookEl && location.port) {
-          initWebhookEl.textContent = `curl -X POST http://127.0.0.1:${location.port}/api/event -H "Content-Type: application/json" -d '{"provider":"custom","state":"running"}'`;
-        }
         loadConsoleInfo();
         loadAgentsList();
+        loadLaunchConfig();
 
         document.querySelectorAll("[data-live-test]").forEach((btn) => {
           btn.addEventListener("click", async () => {
@@ -3532,13 +3456,13 @@
             try {
               await fetch("/api/test", {
                 method: "POST",
-                headers: adminHeaders(),
+                headers: { "Content-Type": "application/json" },
                 body: JSON.stringify({ provider, state }),
               });
               showConsoleToast(
                 state === "idle"
-                  ? "已清除全部联调测试状态，恢复空闲"
-                  : `已向手机背屏推送 [${label}] 测试状态：${state}`
+                  ? `已清除 [${label}] 的联调状态，恢复空闲`
+                  : `已向手机背屏推送 [${label}] 测试状态：${STATE_LABEL[state] || state}`
               );
             } catch (_) {
               showConsoleToast("推送失败，请确认本地服务正在运行", true);
@@ -3562,7 +3486,7 @@
       }
 
       applyConfig();
-      scheduleNextFrame(0);
+      requestAnimationFrame(tick);
     })();
   </script>
 </body>

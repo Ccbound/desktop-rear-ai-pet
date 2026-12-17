@@ -1,6 +1,6 @@
 {
-  "name": "Mi Rear AI Pet",
-  "short_name": "AI Pet",
+  "name": "AI 状态萌宠",
+  "short_name": "AI 萌宠",
   "start_url": "/",
   "display": "fullscreen",
   "orientation": "landscape",

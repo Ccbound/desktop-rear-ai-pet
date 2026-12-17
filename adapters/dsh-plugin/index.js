@@ -45,9 +45,9 @@ export function apply(ctx) {
   const isMain = (session) => session && session.header?.origin !== 'subagent';
   const hashId = (raw) => createHash('sha256').update(String(raw)).digest('hex').slice(0, 24);
 
-  function send(session, state, turn, eventName, completion = false, seq = undefined) {
+  function send(session, state, turn, eventName, completion = false) {
     if (!isMain(session)) return;
-    const payload = {
+    postEvent({
       provider: 'dsh',
       state,
       event: eventName || state,
@@ -55,11 +55,7 @@ export function apply(ctx) {
       turn: turn || hashId(randomUUID()),
       completion,
       at: Date.now() / 1000,
-    };
-    if (typeof seq === 'number') {
-      payload.seq = seq;
-    }
-    postEvent(payload);
+    });
   }
 
   ctx.on(
@@ -68,26 +64,22 @@ export function apply(ctx) {
       if (!isMain(session) || !event) return;
       if (event.type === 'turn/start') {
         const turn = hashId(randomUUID());
-        const stateObj = { turn, seq: 1, questions: 0, approvals: new Set() };
-        active.set(session, stateObj);
-        send(session, 'running', turn, 'turn/start', false, stateObj.seq);
+        active.set(session, { turn, questions: 0, approvals: new Set() });
+        send(session, 'running', turn, 'turn/start', false);
       } else if (event.type === 'turn/end') {
-        const current = active.get(session);
-        const turn = current?.turn ?? hashId(randomUUID());
-        const seq = current ? ++current.seq : 1;
+        const turn = active.get(session)?.turn ?? hashId(randomUUID());
         active.delete(session);
         const mapped = endState(event.data?.reason);
-        send(session, mapped.state, turn, 'turn/end', mapped.completion, seq);
+        send(session, mapped.state, turn, 'turn/end', mapped.completion);
       } else if (event.type === 'approval/asked') {
         const current = active.get(session);
         if (current && event.data?.id !== undefined) current.approvals.add(event.data.id);
-        const seq = current ? ++current.seq : undefined;
-        send(session, 'waiting_user', current?.turn, 'approval/asked', false, seq);
+        send(session, 'waiting_user', current?.turn, 'approval/asked', false);
       } else if (event.type === 'approval/decided') {
         const current = active.get(session);
         if (current && event.data?.id !== undefined) current.approvals.delete(event.data.id);
         if (current && !current.questions && !current.approvals.size) {
-          send(session, 'running', current.turn, 'approval/decided', false, ++current.seq);
+          send(session, 'running', current.turn, 'approval/decided', false);
         }
       }
     },
@@ -101,7 +93,7 @@ export function apply(ctx) {
       const current = isMain(session) && active.get(session);
       if (current) {
         current.questions++;
-        send(session, 'waiting_user', current.turn, 'user-questions/request', false, ++current.seq);
+        send(session, 'waiting_user', current.turn, 'user-questions/request', false);
       }
       try {
         return await next();
@@ -109,7 +101,7 @@ export function apply(ctx) {
         if (current && active.get(session) === current) {
           current.questions--;
           if (!current.questions && !current.approvals.size) {
-            send(session, 'running', current.turn, 'user-questions/resolved', false, ++current.seq);
+            send(session, 'running', current.turn, 'user-questions/resolved', false);
           }
         }
       }

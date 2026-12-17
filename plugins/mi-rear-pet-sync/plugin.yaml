@@ -1,0 +1,7 @@
+id: mi-rear-pet-sync
+version: 0.1.0
+name: AI 状态萌宠 · Octop 同步
+description: 将 Octop Agent 生命周期状态（running / waiting_user / failed / completed_unread）实时推送到 AI 状态萌宠本地服务 127.0.0.1:8765
+group: ops
+kind: hook
+entry: main.py

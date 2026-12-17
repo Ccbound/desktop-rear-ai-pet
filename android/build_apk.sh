@@ -18,11 +18,6 @@ DEX_DIR="$BUILD_DIR/dex"
 DIST_DIR="$SCRIPT_DIR/dist"
 KEYSTORE="$SCRIPT_DIR/mirearpet.jks"
 
-if [[ ! -f "$KEYSTORE" && "${ALLOW_CREATE_KEYSTORE:-0}" != 1 ]]; then
-  echo "缺少 $KEYSTORE，请恢复原签名密钥以支持覆盖升级。仅首次创建独立签名时设置 ALLOW_CREATE_KEYSTORE=1。" >&2
-  exit 1
-fi
-
 rm -rf "$BUILD_DIR"
 mkdir -p "$GEN_DIR" "$OBJ_DIR" "$DEX_DIR" "$DIST_DIR"
 
@@ -37,13 +32,8 @@ done
 
 echo "[2/6] Compiling & linking Android resources (aapt2)..."
 "$BUILD_TOOLS/aapt2" compile --dir "$SCRIPT_DIR/res" -o "$BUILD_DIR/res.zip"
-PREVIEW_ASSETS="$BUILD_DIR/preview-assets"
-mkdir -p "$PREVIEW_ASSETS"
-trap 'rm -f "$PREVIEW_ASSETS/preview_pet.html"' EXIT
-cp "$SCRIPT_DIR/../web/index.html" "$PREVIEW_ASSETS/preview_pet.html"
 "$BUILD_TOOLS/aapt2" link \
   -o "$BUILD_DIR/unsigned.apk" \
-  -A "$PREVIEW_ASSETS" \
   -I "$ANDROID_JAR" \
   --manifest "$SCRIPT_DIR/AndroidManifest.xml" \
   --java "$GEN_DIR" \
@@ -81,7 +71,7 @@ echo "[5/6] Packaging classes.dex & aligning APK..."
 "$BUILD_TOOLS/zipalign" -f -p 4 "$BUILD_DIR/unsigned.apk" "$BUILD_DIR/aligned.apk"
 
 echo "[6/6] Signing APK (v1 + v2 + v3)..."
-if [[ ! -f "$KEYSTORE" && "${ALLOW_CREATE_KEYSTORE:-0}" == 1 ]]; then
+if [[ ! -f "$KEYSTORE" ]]; then
   keytool -genkeypair -v \
     -keystore "$KEYSTORE" \
     -storepass mirearpet2026 \
@@ -106,5 +96,4 @@ fi
 
 "$BUILD_TOOLS/apksigner" verify --verbose "$DIST_DIR/MiRearPet.apk" | head -n 6
 ls -lh "$DIST_DIR/MiRearPet.apk"
-shasum -a 256 "$DIST_DIR/MiRearPet.apk"
 echo "DONE: $DIST_DIR/MiRearPet.apk"

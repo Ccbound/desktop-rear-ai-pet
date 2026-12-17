@@ -13,6 +13,62 @@
 
 ---
 
+## 🖥️ 电脑桌面悬浮桌宠（本二开版重点）
+
+除了把状态投到手机背屏，本仓库还带一个**常驻电脑桌面的透明悬浮桌宠**（`octopet_desktop.pyw`），直接在你眼前显示当前 AI 的工作状态，不用低头看手机。
+
+### 启动
+
+- **Windows**：双击 `一键启动_Windows.bat`（会同时拉起 8765 服务端、桌面桌宠和状态桥接）
+- **开机自启**：由 `autostart_pet.pyw` 协同启动器托管，带 6 秒延迟 + 存活检测，避免与计划任务抢互斥锁
+- 桌宠启动后常驻屏幕右下角，右键菜单可「打开控制台 / 打开当前 AI / 上班ing / 下班ing / 桌面整理 / 重新加载配置 / 退出」
+
+### 交互
+
+| 操作 | 效果 |
+|---|---|
+| 拖动 | 移动桌宠，位置自动记忆 |
+| 单击 | Wink 一下 |
+| 双击 | 按配置启动当前展示的 AI（空闲时走默认目标） |
+| 右键 | 呼出功能菜单 |
+| `Ctrl + Alt + O` | 启动 / 聚焦 Octop |
+
+### 状态与配色（文字在宠物底部，无黑框、无描边）
+
+状态来自本机 `/api/status` 的 1 秒轮询，文字颜色对齐默认皮肤：
+
+| 状态 | 含义 | 文字颜色 |
+|---|---|---|
+| `idle` | 空闲 | 银白 |
+| `sleepy` | 困倦趴睡（空闲 22 秒后） | 银白 |
+| `running` | 工作中 | 青色 |
+| `waiting_user` | 等待你确认 | 琥珀 |
+| `completed_unread` | 已完成未读 | 绿色 |
+| `failed` | 出错 | 珊瑚红 |
+
+- **静默收敛**：连续 90 秒没有 AI 事件才把 `running` 收敛为空闲，避免"明明还在跑却秒睡"
+- 透明窗口用 Win32 `UpdateLayeredWindow` 逐像素合成，真透明；Pillow 3 倍超采样抗锯齿
+- `running / waiting_user / completed_unread / failed` 四个状态不左右晃动；`idle / sleepy` 保留原有呼吸感
+
+### 🐱 Cat 皮肤（粉紫兔猫）
+
+默认皮肤是矢量赛博眼；**cat 皮肤**（`assets/skin_cat/`，粉紫兔猫）是一套逐帧贴图皮肤，在 `octopet_desktop.cfg` 里设置 `"skin": "cat"` 生效。它为每个状态准备了独立动画：
+
+| 状态 | 动画素材 | 帧率 / 说明 |
+|---|---|---|
+| `running` | `run/run_0..11.png` | 10 fps 奔跑，补间自动播放 |
+| `idle` | `idle/idle_00..23.png` | 10 fps 耳朵摆动，2.4 秒一轮 |
+| `sleepy` | `sleepy/sleepy_00..23.png` | 8 fps 呼吸趴睡，3 秒一轮 |
+| `waiting_user` | `waiting_user/waiting_user_00..11.png` | 9 fps |
+| `completed_unread` | `completed_unread/completed_unread_00..02.png` | 12 fps 盘坐撒花 + 甩尾 |
+| `failed` | `failed/failed_00..11.png` | 7 fps 抽泣动画 |
+
+- 贴图缺失会自动回落到默认矢量皮肤配色；角色在画布里留出底部文字带，不遮挡宠物本体
+- cat 皮肤的状态文字配色与默认皮肤一致（青 / 琥珀 / 绿 / 红），只是图画不同
+- 想加自己的帧动画：按上面目录命名丢 PNG 进去，桌宠会自动识别播放，无需改代码
+
+---
+
 ## 最爽玩法：把下面这句话直接发给你的 AI，让它全自动帮你装好！
 
 无论你用的是 **Codex、DeepSeek Harness、Claude Code、Antigravity、WorkBuddy 还是 Cursor**，直接把下面这句话发给你的 AI（仓库内置了专门给 AI 读的 [`AGENTS.md`](./AGENTS.md) 自动化操作手册）：

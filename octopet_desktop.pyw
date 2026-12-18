@@ -2485,6 +2485,7 @@ class OctopPet:
         menu = user32.CreatePopupMenu()
         user32.AppendMenuW(menu, 0, 104, "打开当前 AI")
         user32.AppendMenuW(menu, 0x00000800, 0, None)     # MF_SEPARATOR
+        user32.AppendMenuW(menu, 0, 109, "今日安排")
         user32.AppendMenuW(menu, 0, 106, "上班ing")
         user32.AppendMenuW(menu, 0, 107, "下班ing")
         user32.AppendMenuW(menu, 0x00000800, 0, None)     # MF_SEPARATOR
@@ -2501,6 +2502,8 @@ class OctopPet:
             self.launch_current()
         elif cmd == 108:
             self.run_desktop_tidy()
+        elif cmd == 109:
+            self._queue_today_cron_notices()
         elif cmd == 106:
             self.run_work_switch("In")
         elif cmd == 107:
@@ -2558,10 +2561,11 @@ class OctopPet:
         return ok
 
     def _queue_today_cron_notices(self):
-        """上班ing 后：读 Octop 今日定时任务，塞进既有气泡队列（复用通知系统）。
+        """读 Octop 今日定时任务，塞进既有气泡队列（复用通知系统）。
 
+        由右键「今日安排」手动触发，也在「上班ing」后自动调用。
         成功读到 → 每条任务一张气泡（标题=时间，正文=任务名，来源=Octop 提醒）；
-        今天没有 → 一张"今日无定时任务"的气泡。全程只读，异常静默不影响上班流程。
+        今天没有 → 一张"今日无定时任务"的气泡。全程只读，异常静默不影响主流程。
         """
         try:
             tasks = _octop_today_tasks()

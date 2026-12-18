@@ -17,6 +17,7 @@ import random
 import shlex
 import shutil
 import socket
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -2551,7 +2552,43 @@ class OctopPet:
         label = "上班ing" if mode == "In" else "下班ing"
         self._spawn("hint", W * 0.42, H * 0.30,
                     text=(label if ok else "失败"), vy=-22, decay=0.6)
+        # 上班：把 Octop 里「今天计划触发」的定时任务用现有气泡逐条通知
+        if mode == "In":
+            self._queue_today_cron_notices()
         return ok
+
+    def _queue_today_cron_notices(self):
+        """上班ing 后：读 Octop 今日定时任务，塞进既有气泡队列（复用通知系统）。
+
+        成功读到 → 每条任务一张气泡（标题=时间，正文=任务名，来源=Octop 提醒）；
+        今天没有 → 一张"今日无定时任务"的气泡。全程只读，异常静默不影响上班流程。
+        """
+        try:
+            tasks = _octop_today_tasks()
+        except Exception:
+            tasks = []
+        now = time.time()
+        if tasks:
+            for hm, name in tasks[:8]:   # 最多 8 条，避免刷屏（队列本就限 8）
+                self.notice_queue.append({
+                    "id": f"local:cron:{now:.3f}:{hm}:{name}",
+                    "title": f"⏰ {hm} 今日提醒",
+                    "source": f"Octop 定时任务 · {len(tasks)} 项",
+                    "body": name,
+                    "url": "",
+                    "shown_at": now,
+                    "until": 0.0,   # tick 里会按队列长度重算轮播时长
+                })
+        else:
+            self.notice_queue.append({
+                "id": f"local:cron:none:{now:.3f}",
+                "title": "今日定时任务",
+                "source": "Octop 定时任务",
+                "body": "今天没有配置的定时任务",
+                "url": "",
+                "shown_at": now,
+                "until": 0.0,
+            })
 
     def reload_config(self):
         """清进程探测缓存并即时读取最新双击配置，给可见反馈。
@@ -2784,7 +2821,8 @@ class OctopPet:
 
     def _ack_notice(self, nid):
         """通知服务端该提醒已看，避免下次轮询又弹。"""
-        if not nid:
+        if not nid or str(nid).startswith("local:"):
+            # 本地生成的气泡（如上班时的今日定时任务）没有服务端记录，无需 ack
             return
         def worker():
             try:
@@ -3688,6 +3726,64 @@ def _scan_for_work_dir(limit=600):
 # 工作目录解析结果缓存。必须连「没找到」一起缓存：
 # 没有这个脚本的机器上，不缓存就会每次点菜单都重扫一遍盘，界面卡住。
 _WORK_DIR_CACHE = {"settled": False, "dir": ""}
+
+
+def _octop_today_tasks():
+    """只读读取 Octop 定时任务里「计划触发日 = 今天」的启用任务。
+
+    数据源 ~/.octop/octop.db 的 cron_jobs 表，schedule_spec 两种格式：
+      cron:45 13 31 12 *               → 分 时 日 月 周（日/月是具体数字才是"某天"）
+      date:2026-12-04T14:45:00+08:00   → 一次性任务的具体日期时间
+    返回 [(HH:MM, 任务名), ...] 按时间升序；任何异常都静默返回空，绝不影响桌宠。
+    """
+    import datetime as _dt
+    db = os.path.join(os.path.expanduser("~"), ".octop", "octop.db")
+    if not os.path.isfile(db):
+        return []
+    now = _dt.datetime.now()
+    out = []
+    try:
+        # 只读 URI 模式：不锁库、不写盘，Octop 主进程照常运行
+        con = sqlite3.connect("file:" + db.replace("\\", "/") + "?mode=ro", uri=True,
+                              timeout=1.5)
+        rows = con.execute(
+            "SELECT name, schedule_spec FROM cron_jobs WHERE enabled=1"
+        ).fetchall()
+        con.close()
+    except Exception:
+        return []
+
+    for name, spec in rows:
+        name = str(name or "").strip()
+        spec = str(spec or "").strip()
+        if not spec:
+            continue
+        try:
+            mon = day = hh = mm = None
+            if spec.startswith("date:"):
+                # date:2026-12-04T14:45:00+08:00 —— 直接按固定位置切，避开时区
+                raw = spec[5:]
+                mon, day = int(raw[5:7]), int(raw[8:10])
+                hh, mm = int(raw[11:13]), int(raw[14:16])
+            elif spec.startswith("cron:"):
+                fields = spec[5:].split()
+                if len(fields) < 4:
+                    continue
+                mm_s, hh_s, day_s, mon_s = fields[:4]
+                # 只认"具体某月某日"；含 * / , / 等表达式的是周期任务，不算"今天"
+                if not (day_s.isdigit() and mon_s.isdigit()
+                        and hh_s.isdigit() and mm_s.isdigit()):
+                    continue
+                mon, day = int(mon_s), int(day_s)
+                hh, mm = int(hh_s), int(mm_s)
+            else:
+                continue
+            if mon == now.month and day == now.day:
+                out.append((f"{hh:02d}:{mm:02d}", name or "定时任务"))
+        except Exception:
+            continue
+    out.sort(key=lambda x: x[0])
+    return out
 
 
 def _stable_work_dir():

@@ -2594,6 +2594,40 @@ class OctopPet:
                 "until": 0.0,
             })
 
+    def _poll_cron_results(self):
+        """轮询 Octop 定时任务执行结果，新完成的用气泡弹出。
+
+        首次只记录已有 run_id 不回放旧消息；之后按 run_id 去重，
+        每次最多补 3 条，避免刷屏。全程只读，异常静默。
+        """
+        results = _octop_cron_results(since_ts=time.time() - 3600)
+        if not hasattr(self, "_seen_cron_run_ids"):
+            self._seen_cron_run_ids = {rid for rid, _, _ in results}
+            return
+        fresh = []
+        for rid, name, summary in results:
+            if rid in self._seen_cron_run_ids:
+                continue
+            self._seen_cron_run_ids.add(rid)
+            fresh.append((rid, name, summary))
+        if len(self._seen_cron_run_ids) > 200:
+            self._seen_cron_run_ids = set(list(self._seen_cron_run_ids)[-100:])
+        if not fresh:
+            return
+        now = time.time()
+        for rid, name, summary in fresh[-3:]:
+            if len(self.notice_queue) >= 8:
+                break
+            self.notice_queue.append({
+                "id": f"local:cronrun:{rid}",
+                "title": f"⏰ {name}"[:80],
+                "source": "Octop 定时任务 · 执行结果",
+                "body": summary[:400],
+                "url": "",
+                "shown_at": now,
+                "until": 0.0,
+            })
+
     def reload_config(self):
         """清进程探测缓存并即时读取最新双击配置，给可见反馈。
 
@@ -3626,6 +3660,14 @@ class OctopPet:
                     self._bridge_check_at = time.time() + 10.0
                     if not self._port_open(BRIDGE_PORT):
                         self._spawn_bridge()
+                # Octop 定时任务执行结果：每 5 秒只读查一次 cron_runs，
+                # 新完成的自动弹气泡（首次只记基线、不回放旧消息）。
+                if time.time() >= getattr(self, "_cron_check_at", 0.0):
+                    self._cron_check_at = time.time() + 5.0
+                    try:
+                        self._poll_cron_results()
+                    except Exception:
+                        pass
                 time.sleep(1)
         threading.Thread(target=worker, daemon=True).start()
 
@@ -3787,6 +3829,44 @@ def _octop_today_tasks():
         except Exception:
             continue
     out.sort(key=lambda x: x[0])
+    return out
+
+
+def _octop_cron_results(since_ts=None):
+    """只读读取 Octop 定时任务最近成功执行的结果（cron_runs 表）。
+
+    返回按时间升序的 [(run_id, 任务名, 结果正文), ...]；
+    since_ts 用于只取最近一段时间的记录，避免补弹很久以前的旧消息。
+    任何异常都静默返回空，绝不影响桌宠。
+    """
+    db = os.path.join(os.path.expanduser("~"), ".octop", "octop.db")
+    if not os.path.isfile(db):
+        return []
+    try:
+        # 只读 URI 模式：不锁库、不写盘，Octop 主进程照常运行
+        con = sqlite3.connect("file:" + db.replace("\\", "/") + "?mode=ro",
+                              uri=True, timeout=1.5)
+        rows = con.execute(
+            "SELECT r.run_id, r.started_at, r.summary, j.name "
+            "FROM cron_runs r LEFT JOIN cron_jobs j ON r.cron_id = j.cron_id "
+            "WHERE r.status='succeeded' ORDER BY r.id DESC LIMIT 20"
+        ).fetchall()
+        con.close()
+    except Exception:
+        return []
+    out = []
+    for run_id, started_at, summary, name in rows:
+        run_id = str(run_id or "").strip()
+        summary = " ".join(str(summary or "").split())
+        if not run_id or not summary:
+            continue
+        try:
+            if since_ts is not None and int(started_at or 0) < since_ts:
+                continue
+        except (TypeError, ValueError):
+            continue
+        out.append((run_id, str(name or "Octop 定时任务").strip(), summary))
+    out.reverse()
     return out
 
 

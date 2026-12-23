@@ -14,6 +14,7 @@ import json
 import math
 import os
 import random
+import re
 import shlex
 import shutil
 import socket
@@ -560,6 +561,35 @@ def _launch_target(target):
         return False
 
 
+_URL_RE = re.compile(r"(?:https?://|file://|mailto:)[^\s<>\"'，。；、）)\]]+",
+                     re.IGNORECASE)
+_SAFE_SCHEMES = ("http://", "https://", "file://", "mailto:")
+
+
+def _clean_url(u):
+    u = str(u or "").strip().strip('"').strip("'").strip("<>")
+    return u.rstrip(".,;:!?，。；：！？、）)]】\"'")
+
+
+def _extract_links(notice):
+    """汇总气泡里的可点击链接：url 字段优先，再扫标题与正文中的 URL 文本。
+
+    去重保序、最多 3 条；只放行 http/https/file/mailto，避免误把本地路径当命令执行。
+    """
+    out = []
+
+    def add(u):
+        u = _clean_url(u)
+        if u.lower().startswith(_SAFE_SCHEMES) and u not in out and len(out) < 3:
+            out.append(u)
+
+    add(notice.get("url"))
+    for key in ("title", "body"):
+        for hit in _URL_RE.findall(str(notice.get(key) or "")):
+            add(hit)
+    return out
+
+
 # 所有子进程隐藏控制台：pythonw 下调用 tasklist/cmd 也会闪黑框
 NO_WINDOW_FLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
 
@@ -897,6 +927,7 @@ MK_LBUTTON = 0x0001
 ULW_ALPHA = 0x00000002
 AC_SRC_OVER = 0x00; AC_SRC_ALPHA = 0x01
 IDC_HAND = 32513
+IDC_HAND_LINK = 32649   # 真正的手型光标，仅用于气泡内链接热区
 TPM_RETURNCMD = 0x0100; TPM_LEFTBUTTON = 0x0000
 MOD_CONTROL = 0x0002; MOD_ALT = 0x0001; VK_O = 0x4F
 HOTKEY_ID = 0xA001
@@ -1571,6 +1602,9 @@ class NoticeWindow:
         self._title_text = ""
         self._body_lines = []
         self._cron_draw = []        # 「今日安排」专用排版指令，空 = 走普通正文
+        self._notice_links = []     # 本条气泡的可点击链接（url 字段 + 正文 URL）
+        self._link_rects = []       # [(url, 1x 命中矩形)]，由 _draw_base 生成
+        self._link_y_rel = 0        # 链接行相对气泡顶的 1x y
         self.hwnd = None
         self.hinstance = None
         self.wndproc = None
@@ -1584,6 +1618,7 @@ class NoticeWindow:
         self.font_src = _font("msyh.ttc", 18 * self.SS)
         self.font_body = _font("msyh.ttc", 22 * self.SS)
         self.font_time = _font("msyhbd.ttc", 19 * self.SS)
+        self.font_link = _font("msyhbd.ttc", 15 * self.SS)
         self.font_btn = _font("msyhbd.ttc", 17 * self.SS)
         # ---- 气泡猫动画（甩尾 + 眨眼）----
         # 静态底图（气泡/文字/按钮，不含猫）只算一次，每帧只重贴猫，
@@ -1735,6 +1770,9 @@ class NoticeWindow:
     def _measure_notice(self, notice):
         """按内容选择最小可用气泡尺寸，长文优先换行而不是截断。"""
         self._cron_draw = []
+        self._link_rects = []
+        self._notice_links = _extract_links(notice)
+        self._link_y_rel = 0
         # 「今日安排」专用排版：其余通知一律走下面的通用逻辑，不受影响。
         if notice.get("layout") == "cron_summary" and notice.get("rows"):
             self._measure_cron_summary(notice)
@@ -1743,7 +1781,7 @@ class NoticeWindow:
         title = str(notice.get("title") or "提醒")
         body = str(notice.get("body") or "").strip()
         probe = ImageDraw.Draw(Image.new("RGB", (8, 8)))
-        max_lines = 7
+        max_lines = 6 if self._notice_links else 7   # 有链接时腾出一行显示入口
         chosen = None
         for bw in range(self.MIN_BW, self.MAX_BW + 1, 20):
             inner_title = (bw - 96) * self.SS
@@ -1765,6 +1803,9 @@ class NoticeWindow:
             bh = 206 + (len(lines) - 1) * 34
         else:
             bh = 190
+        self._link_y_rel = 100 + max(1, len(lines)) * 34 + 2
+        if self._notice_links:
+            bh += 30          # 链接行高度（含与按钮的留白）
         self.BW = bw
         self.BH = max(self.MIN_BH, min(self.MAX_BH, bh))
         # 猫宽随气泡宽度缩放，并受气泡高度约束，避免短气泡被大猫压住。
@@ -1794,7 +1835,8 @@ class NoticeWindow:
         # 1x 逻辑布局：编号圆 22 + 间隔 10 + 时间列 46 + 间隔 12 = 90
         prefix = 90
         line_h, gap_h = 36, 14       # 行距由通用 34 放松到 36，项间额外留白
-        body_top, bottom_pad = 100, 72
+        body_top = 100
+        bottom_pad = 72 + (30 if self._notice_links else 0)
         max_body_y = self.MAX_BH - bottom_pad
 
         def layout_for(bw, allow_truncate):
@@ -1833,6 +1875,7 @@ class NoticeWindow:
             bw, draw, y = candidates[0][:3]
         else:
             bw, draw, y = layout_for(self.MAX_BW, True)[:3]
+        self._link_y_rel = y + 2
         self.BW = bw
         self.BH = max(self.MIN_BH, min(self.MAX_BH, y + bottom_pad))
         self.cat_w = min(self.MAX_CAT_W, max(120, round(self.BW * 0.42)),
@@ -2221,6 +2264,26 @@ class NoticeWindow:
                 d.text((tx, (by0 + 100 + i * 34) * s), line, font=self.font_body,
                        fill=(44, 44, 42, 255))
 
+        self._link_rects = []
+        if self._notice_links:
+            ly = (by0 + self._link_y_rel) * s
+            lx = tx
+            single = len(self._notice_links) == 1
+            for i, url in enumerate(self._notice_links):
+                label = "打开链接" if single else f"链接 {i + 1}"
+                tw = d.textlength(label, font=self.font_link)
+                pad = 10 * s
+                x1 = lx + tw + pad * 2
+                y1 = ly + 26 * s
+                d.rounded_rectangle([lx, ly, x1, y1], radius=9 * s,
+                                    fill=(232, 244, 255, 255),
+                                    outline=(133, 183, 235, 255), width=1 * s)
+                d.text((lx + pad, ly + 4 * s), label, font=self.font_link,
+                       fill=(24, 95, 165, 255))
+                # 存 1x 客户区坐标，供 WM_LBUTTONUP / WM_SETCURSOR 命中
+                self._link_rects.append((url, (lx / s, ly / s, x1 / s, y1 / s)))
+                lx = x1 + 8 * s
+
         btn = (bx1 - 152, by1 - 58, bx1 - 20, by1 - 18)
         self.btn_rect = btn
         d.rounded_rectangle([v * s for v in btn], radius=18 * s,
@@ -2280,9 +2343,23 @@ class NoticeWindow:
             if self._in_rect(mx, my, self.bubble_rect):
                 return HTCLIENT
             return HTTRANSPARENT
+        if msg == WM_SETCURSOR and self.notice and self._link_rects:
+            pt = POINT()
+            if user32.GetCursorPos(ctypes.byref(pt)):
+                r = wintypes.RECT()
+                user32.GetWindowRect(hwnd, ctypes.byref(r))
+                for _, lr in self._link_rects:
+                    if self._in_rect(pt.x - r.left, pt.y - r.top, lr):
+                        user32.SetCursor(user32.LoadCursorW(None, IDC_HAND_LINK))
+                        return 1
         if msg == WM_LBUTTONUP and self.notice:
             mx = lp & 0xFFFF
             my = (lp >> 16) & 0xFFFF
+            for url, lr in self._link_rects:
+                if self._in_rect(mx, my, (lr[0] - 4, lr[1] - 4,
+                                          lr[2] + 4, lr[3] + 4)):
+                    _launch_target(url)   # 默认浏览器打开，不关闭气泡
+                    return 0
             b = self.btn_rect
             hit = (b[0] - 6, b[1] - 6, b[2] + 6, b[3] + 6)
             if self._in_rect(mx, my, hit):

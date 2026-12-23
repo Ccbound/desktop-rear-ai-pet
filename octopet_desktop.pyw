@@ -701,6 +701,64 @@ def _wrap_text(text, font, max_width, max_lines=3):
         ]
     return lines
 
+def _wrap_text_smart(text, font, max_width):
+    """按词折行：ASCII 串（15:00、12/23）与全角括号内容整体不拆，中文逐字。
+
+    仅供「今日安排」专用排版使用，避免逐字符折行把 15:00 断成 15:0 / 0)，
+    也避免把「（12/23 腾讯会议）」拆得七零八落。
+    """
+    probe = ImageDraw.Draw(Image.new("RGB", (8, 8)))
+    src = str(text or "")
+    closes = "），,、。；：!?"
+    tokens, buf, i = [], "", 0
+    while i < len(src):
+        ch = src[i]
+        if ch in "（(":
+            if buf:
+                tokens.append(buf)
+                buf = ""
+            close = "）" if ch == "（" else ")"
+            j = src.find(close, i + 1)
+            if j != -1:
+                tokens.append(src[i:j + 1])
+                i = j + 1
+                continue
+        if ch.isascii() and (ch.isalnum() or ch in ":/-._"):
+            buf += ch
+            i += 1
+            continue
+        if buf:
+            tokens.append(buf)
+            buf = ""
+        tokens.append(ch)
+        i += 1
+    if buf:
+        tokens.append(buf)
+    lines, cur = [], ""
+    for tk in tokens:
+        trial = cur + tk
+        if not cur or probe.textlength(trial, font=font) <= max_width:
+            cur = trial
+            continue
+        lines.append(cur)
+        if tk in closes:
+            lines[-1] += tk
+            cur = ""
+            continue
+        cur = tk
+        if probe.textlength(cur, font=font) > max_width:
+            part = ""
+            for ch in cur:
+                if part and probe.textlength(part + ch, font=font) > max_width:
+                    lines.append(part)
+                    part = ch
+                else:
+                    part += ch
+            cur = part
+    if cur:
+        lines.append(cur)
+    return lines
+
 def _cubic_bez(p0, p1, p2, p3, n=28):
     """三次贝塞尔采样点，用于复刻 web 上扬月牙眼。"""
     pts = []
@@ -1512,6 +1570,7 @@ class NoticeWindow:
         self._source_text = ""
         self._title_text = ""
         self._body_lines = []
+        self._cron_draw = []        # 「今日安排」专用排版指令，空 = 走普通正文
         self.hwnd = None
         self.hinstance = None
         self.wndproc = None
@@ -1524,6 +1583,7 @@ class NoticeWindow:
         self.font_title = _font("msyhbd.ttc", 28 * self.SS)
         self.font_src = _font("msyh.ttc", 18 * self.SS)
         self.font_body = _font("msyh.ttc", 22 * self.SS)
+        self.font_time = _font("msyhbd.ttc", 19 * self.SS)
         self.font_btn = _font("msyhbd.ttc", 17 * self.SS)
         # ---- 气泡猫动画（甩尾 + 眨眼）----
         # 静态底图（气泡/文字/按钮，不含猫）只算一次，每帧只重贴猫，
@@ -1674,6 +1734,11 @@ class NoticeWindow:
 
     def _measure_notice(self, notice):
         """按内容选择最小可用气泡尺寸，长文优先换行而不是截断。"""
+        self._cron_draw = []
+        # 「今日安排」专用排版：其余通知一律走下面的通用逻辑，不受影响。
+        if notice.get("layout") == "cron_summary" and notice.get("rows"):
+            self._measure_cron_summary(notice)
+            return
         source = f"{notice.get('source') or 'AI'} · 提醒"
         title = str(notice.get("title") or "提醒")
         body = str(notice.get("body") or "").strip()
@@ -1714,6 +1779,74 @@ class NoticeWindow:
         self._title_text = _fit_line(title, self.font_title,
                                      (self.BW - 96) * self.SS, probe)
         self._body_lines = lines
+
+    def _measure_cron_summary(self, notice):
+        """「今日安排」专用排版测量：编号 + 时间列 + 名称列，项间留白与细分隔线。
+
+        只作用于 layout='cron_summary' 的气泡；选最小可用气泡宽度，
+        名称按词折行，整体高度受 MAX_BH 约束，不会挤压「已收到」按钮。
+        """
+        s = self.SS
+        probe = ImageDraw.Draw(Image.new("RGB", (8, 8)))
+        source = f"{notice.get('source') or 'AI'} · 提醒"
+        title = str(notice.get("title") or "提醒")
+        rows = [(str(hm), str(name)) for hm, name in (notice.get("rows") or [])]
+        # 1x 逻辑布局：编号圆 22 + 间隔 10 + 时间列 46 + 间隔 12 = 90
+        prefix = 90
+        line_h, gap_h = 36, 14       # 行距由通用 34 放松到 36，项间额外留白
+        body_top, bottom_pad = 100, 72
+        max_body_y = self.MAX_BH - bottom_pad
+
+        def layout_for(bw, allow_truncate):
+            name_w = (bw - 68 - prefix) * s
+            draw, y, n_lines = [], body_top, 0
+            for idx, (hm, name) in enumerate(rows):
+                lines = _wrap_text_smart(name, self.font_body, name_w) or [""]
+                if idx:
+                    draw.append(("sep", y + gap_h / 2, idx, "", ""))
+                    y += gap_h
+                for j, ln in enumerate(lines):
+                    if y > max_body_y:
+                        if not allow_truncate:
+                            return None
+                        return bw, draw, y, n_lines
+                    draw.append(("item" if j == 0 else "cont", y, idx,
+                                 hm if j == 0 else "", ln))
+                    y += line_h
+                    n_lines += 1
+            if y + bottom_pad > self.MAX_BH and not allow_truncate:
+                return None
+            return bw, draw, y, n_lines
+
+        candidates = []
+        for bw in range(self.MIN_BW, self.MAX_BW + 1, 20):
+            if probe.textlength(title, font=self.font_title) > (bw - 96) * s:
+                continue
+            if probe.textlength(source, font=self.font_src) > (bw - 96) * s:
+                continue
+            got = layout_for(bw, False)
+            if got:
+                candidates.append(got)
+        if candidates:
+            # 优先折行最少（最透气），其次气泡最窄
+            candidates.sort(key=lambda c: (c[3], c[0]))
+            bw, draw, y = candidates[0][:3]
+        else:
+            bw, draw, y = layout_for(self.MAX_BW, True)[:3]
+        self.BW = bw
+        self.BH = max(self.MIN_BH, min(self.MAX_BH, y + bottom_pad))
+        self.cat_w = min(self.MAX_CAT_W, max(120, round(self.BW * 0.42)),
+                         max(120, round(self.BH * 0.62)))
+        cat_h = round(self.cat_w * self.CAT_RATIO)
+        self.pad_top = max(50, cat_h - 18 + 8)
+        self.NW = self.BW + self.PAD_X * 2
+        self.NH = self.BH + self.pad_top + self.PAD_BOTTOM
+        self._source_text = _fit_line(source, self.font_src,
+                                      (self.BW - 96) * s, probe)
+        self._title_text = _fit_line(title, self.font_title,
+                                     (self.BW - 96) * s, probe)
+        self._body_lines = []
+        self._cron_draw = draw
 
     def _layout(self):
         # 气泡固定在窗口左上：通过窗口定位把它贴近桌宠，避开高 DPI 缩放裁切。
@@ -2081,9 +2214,12 @@ class NoticeWindow:
                fill=(24, 95, 165, 255))
         d.text((tx, (by0 + 52) * s), self._title_text, font=self.font_title,
                fill=(12, 68, 124, 255))
-        for i, line in enumerate(self._body_lines):
-            d.text((tx, (by0 + 100 + i * 34) * s), line, font=self.font_body,
-                   fill=(44, 44, 42, 255))
+        if self._cron_draw:
+            self._draw_cron_rows(d, tx, bx0, bx1, by0, s)
+        else:
+            for i, line in enumerate(self._body_lines):
+                d.text((tx, (by0 + 100 + i * 34) * s), line, font=self.font_body,
+                       fill=(44, 44, 42, 255))
 
         btn = (bx1 - 152, by1 - 58, bx1 - 20, by1 - 18)
         self.btn_rect = btn
@@ -2097,6 +2233,30 @@ class NoticeWindow:
                font=self.font_btn, fill=(255, 255, 255, 255))
 
         return img.resize((self.NW, self.NH), Image.LANCZOS)
+
+    def _draw_cron_rows(self, d, tx, bx0, bx1, by0, s):
+        """按 _measure_cron_summary 产出的指令绘制分列正文。"""
+        num_x = (bx0 + 34) * s
+        time_x = (bx0 + 34 + 32) * s
+        name_x = (bx0 + 34 + 90) * s
+        for kind, y, idx, hm, text in self._cron_draw:
+            if kind == "sep":
+                d.line([(tx, (by0 + y) * s), ((bx1 - 34) * s, (by0 + y) * s)],
+                       fill=(206, 226, 246, 255), width=1 * s)
+                continue
+            if kind == "item":
+                ny = (by0 + y + 3) * s
+                d.ellipse([num_x, ny, num_x + 22 * s, ny + 22 * s],
+                          fill=(219, 238, 253, 255),
+                          outline=(133, 183, 235, 255), width=1 * s)
+                label = str(idx + 1)
+                tw = d.textlength(label, font=self.font_time)
+                d.text((num_x + (22 * s - tw) / 2, ny + 1 * s), label,
+                       font=self.font_time, fill=(24, 95, 165, 255))
+                d.text((time_x, (by0 + y) * s), hm, font=self.font_time,
+                       fill=(24, 95, 165, 255))
+            d.text((name_x, (by0 + y) * s), text, font=self.font_body,
+                   fill=(44, 44, 42, 255))
 
     def _redraw(self):
         if not self.notice:
@@ -2581,6 +2741,8 @@ class OctopPet:
                 "title": f"今日安排 · {len(tasks)} 项",
                 "source": "Octop 定时任务",
                 "body": body,
+                "layout": "cron_summary",
+                "rows": [[hm, name] for hm, name in tasks],
                 "url": "",
                 "shown_at": now,
                 "until": 0.0,   # 单条常驻，点「已收到」才消失

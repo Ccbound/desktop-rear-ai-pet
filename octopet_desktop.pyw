@@ -2561,11 +2561,13 @@ class OctopPet:
         return ok
 
     def _queue_today_cron_notices(self):
-        """读 Octop 今日定时任务，塞进既有气泡队列（复用通知系统）。
+        """读 Octop 今日定时任务，汇总成「一张」气泡（复用通知系统）。
 
         由右键「今日安排」手动触发，也在「上班ing」后自动调用。
-        成功读到 → 每条任务一张气泡（标题=时间，正文=任务名，来源=Octop 提醒）；
-        今天没有 → 一张"今日无定时任务"的气泡。全程只读，异常静默不影响主流程。
+        有任务 → 单张气泡，正文每行一项列出今日全部「时间 任务名」，
+                 标题标注总项数；气泡窗口会按内容自动放大（最多 7 行）。
+        今天没有 → 一张"今日无定时任务"的气泡。
+        全程只读，异常静默不影响主流程。
         """
         try:
             tasks = _octop_today_tasks()
@@ -2573,16 +2575,16 @@ class OctopPet:
             tasks = []
         now = time.time()
         if tasks:
-            for hm, name in tasks[:8]:   # 最多 8 条，避免刷屏（队列本就限 8）
-                self.notice_queue.append({
-                    "id": f"local:cron:{now:.3f}:{hm}:{name}",
-                    "title": f"⏰ {hm} 今日提醒",
-                    "source": f"Octop 定时任务 · {len(tasks)} 项",
-                    "body": name,
-                    "url": "",
-                    "shown_at": now,
-                    "until": 0.0,   # tick 里会按队列长度重算轮播时长
-                })
+            body = "\n".join(f"{hm}  {name}" for hm, name in tasks)
+            self.notice_queue.append({
+                "id": f"local:cron:summary:{now:.3f}",
+                "title": f"今日安排 · {len(tasks)} 项",
+                "source": "Octop 定时任务",
+                "body": body,
+                "url": "",
+                "shown_at": now,
+                "until": 0.0,   # 单条常驻，点「已收到」才消失
+            })
         else:
             self.notice_queue.append({
                 "id": f"local:cron:none:{now:.3f}",

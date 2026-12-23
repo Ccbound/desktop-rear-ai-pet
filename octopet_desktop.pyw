@@ -590,6 +590,86 @@ def _extract_links(notice):
     return out
 
 
+def _split_by_links(text, links):
+    """把一段文本切成 [(片段, 完整 url 或 None)]，链接片段整体保留。"""
+    parts, pos = [], 0
+    while pos < len(text):
+        best = None
+        for url in links:
+            k = text.find(url, pos)
+            if k != -1 and (best is None or k < best[0]):
+                best = (k, url)
+        if best is None:
+            parts.append((text[pos:], None))
+            break
+        if best[0] > pos:
+            parts.append((text[pos:best[0]], None))
+        parts.append((best[1], best[1]))
+        pos = best[0] + len(best[1])
+    return parts
+
+
+def _wrap_body_with_links(text, font, max_width, max_lines, links):
+    """按像素折行，URL 作为整体不拆；返回 (行, 是否被截断)。
+
+    每行是 [(片段, 完整 url 或 None)]，供绘制时把链接文字染色并生成热区，
+    避免逐字符折行把链接拦腰截断后无法点击。
+    """
+    probe = ImageDraw.Draw(Image.new("RGB", (8, 8)))
+    lines = []
+    for para in str(text or "").splitlines() or [""]:
+        cur, cur_text = [], ""
+        for part_text, url in _split_by_links(para, links):
+            tokens = [part_text] if url else list(part_text)
+            for tk in tokens:
+                if url and probe.textlength(tk, font=font) > max_width:
+                    pieces = list(tk)      # 超长 URL 才逐字符拆，每片仍归属该 url
+                else:
+                    pieces = [tk]
+                for t in pieces:
+                    if cur_text and probe.textlength(cur_text + t, font=font) > max_width:
+                        lines.append(cur)
+                        cur, cur_text = [], ""
+                    if cur and cur[-1][1] == url:
+                        cur[-1] = (cur[-1][0] + t, url)
+                    else:
+                        cur.append((t, url))
+                    cur_text += t
+        if cur:
+            lines.append(cur)
+    truncated = False
+    if len(lines) > max_lines:
+        tail = "".join(t for line in lines[max_lines - 1:] for t, _ in line)
+        lines = lines[:max_lines - 1] + [[(_fit_line(tail, font, max_width, probe), None)]]
+        truncated = True
+    return lines, truncated
+
+
+def _chunks_for_line(text, links):
+    """已折行的一行文本 → 分段；兼容链接被折行拆断后的残片。"""
+    for url in links:
+        if len(text) >= 4 and url.find(text) != -1:
+            return [(text, url)]
+    return _split_by_links(text, links)
+
+
+def _draw_line_chunks(d, x, y, chunks, font, s, rects):
+    """绘制一行分段文本：链接段蓝色带下划线，并把 1x 命中矩形记入 rects。"""
+    cx = x
+    for text, url in chunks:
+        w = d.textlength(text, font=font)
+        if url:
+            d.text((cx, y), text, font=font, fill=(24, 95, 165, 255))
+            d.line([(cx, y + 26 * s), (cx + w, y + 26 * s)],
+                   fill=(133, 183, 235, 255), width=1 * s)
+            if rects is not None:
+                rects.append((url, (cx / s, y / s - 3,
+                                   (cx + w) / s, y / s + 27)))
+        else:
+            d.text((cx, y), text, font=font, fill=(44, 44, 42, 255))
+        cx += w
+
+
 # 所有子进程隐藏控制台：pythonw 下调用 tasklist/cmd 也会闪黑框
 NO_WINDOW_FLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
 
@@ -1603,6 +1683,7 @@ class NoticeWindow:
         self._body_lines = []
         self._cron_draw = []        # 「今日安排」专用排版指令，空 = 走普通正文
         self._notice_links = []     # 本条气泡的可点击链接（url 字段 + 正文 URL）
+        self._orphan_links = []     # 未显示在正文/标题里的链接，需补一行链接文字
         self._link_rects = []       # [(url, 1x 命中矩形)]，由 _draw_base 生成
         self._link_y_rel = 0        # 链接行相对气泡顶的 1x y
         self.hwnd = None
@@ -1773,6 +1854,10 @@ class NoticeWindow:
         self._link_rects = []
         self._notice_links = _extract_links(notice)
         self._link_y_rel = 0
+        # 正文/标题里没出现过的链接（通常来自 url 字段）：单独补一行链接文字
+        self._orphan_links = [u for u in self._notice_links
+                              if u not in str(notice.get("body") or "")
+                              and u not in str(notice.get("title") or "")]
         # 「今日安排」专用排版：其余通知一律走下面的通用逻辑，不受影响。
         if notice.get("layout") == "cron_summary" and notice.get("rows"):
             self._measure_cron_summary(notice)
@@ -1781,22 +1866,28 @@ class NoticeWindow:
         title = str(notice.get("title") or "提醒")
         body = str(notice.get("body") or "").strip()
         probe = ImageDraw.Draw(Image.new("RGB", (8, 8)))
-        max_lines = 6 if self._notice_links else 7   # 有链接时腾出一行显示入口
+        max_lines = 6 if self._orphan_links else 7
+
+        def wrap_at(width):
+            if self._notice_links:
+                return _wrap_body_with_links(body, self.font_body, width,
+                                             max_lines, self._notice_links)
+            plain = _wrap_text(body, self.font_body, width, max_lines=max_lines)
+            return plain, any("…" in ln for ln in plain)
+
         chosen = None
         for bw in range(self.MIN_BW, self.MAX_BW + 1, 20):
             inner_title = (bw - 96) * self.SS
             inner_body = (bw - 110) * self.SS
             title_ok = probe.textlength(title, font=self.font_title) <= inner_title
             source_ok = probe.textlength(source, font=self.font_src) <= inner_title
-            lines = _wrap_text(body, self.font_body, inner_body, max_lines=max_lines)
-            body_ok = not any("…" in line for line in lines)
-            if title_ok and source_ok and body_ok:
+            lines, truncated = wrap_at(inner_body)
+            if title_ok and source_ok and not truncated:
                 chosen = (bw, lines)
                 break
         if chosen is None:
             bw = self.MAX_BW
-            lines = _wrap_text(body, self.font_body, (bw - 110) * self.SS,
-                               max_lines=max_lines)
+            lines, _ = wrap_at((bw - 110) * self.SS)
         else:
             bw, lines = chosen
         if lines:
@@ -1804,8 +1895,8 @@ class NoticeWindow:
         else:
             bh = 190
         self._link_y_rel = 100 + max(1, len(lines)) * 34 + 2
-        if self._notice_links:
-            bh += 30          # 链接行高度（含与按钮的留白）
+        if self._orphan_links:
+            bh += 30          # 补一行链接文字（来自 url 字段）
         self.BW = bw
         self.BH = max(self.MIN_BH, min(self.MAX_BH, bh))
         # 猫宽随气泡宽度缩放，并受气泡高度约束，避免短气泡被大猫压住。
@@ -1836,7 +1927,7 @@ class NoticeWindow:
         prefix = 90
         line_h, gap_h = 36, 14       # 行距由通用 34 放松到 36，项间额外留白
         body_top = 100
-        bottom_pad = 72 + (30 if self._notice_links else 0)
+        bottom_pad = 72 + (30 if self._orphan_links else 0)
         max_body_y = self.MAX_BH - bottom_pad
 
         def layout_for(bw, allow_truncate):
@@ -2257,32 +2348,33 @@ class NoticeWindow:
                fill=(24, 95, 165, 255))
         d.text((tx, (by0 + 52) * s), self._title_text, font=self.font_title,
                fill=(12, 68, 124, 255))
+        self._link_rects = []
         if self._cron_draw:
             self._draw_cron_rows(d, tx, bx0, bx1, by0, s)
         else:
             for i, line in enumerate(self._body_lines):
-                d.text((tx, (by0 + 100 + i * 34) * s), line, font=self.font_body,
-                       fill=(44, 44, 42, 255))
+                y = (by0 + 100 + i * 34) * s
+                if isinstance(line, list):       # 有链接时的结构化行
+                    _draw_line_chunks(d, tx, y, line, self.font_body, s,
+                                      self._link_rects)
+                else:
+                    d.text((tx, y), line, font=self.font_body,
+                           fill=(44, 44, 42, 255))
 
-        self._link_rects = []
-        if self._notice_links:
+        # 正文/标题里没出现过的链接（通常来自 url 字段）：补一行链接文字，
+        # 蓝色带下划线，点击文字本身用默认浏览器打开。
+        if self._orphan_links:
             ly = (by0 + self._link_y_rel) * s
-            lx = tx
-            single = len(self._notice_links) == 1
-            for i, url in enumerate(self._notice_links):
-                label = "打开链接" if single else f"链接 {i + 1}"
-                tw = d.textlength(label, font=self.font_link)
-                pad = 10 * s
-                x1 = lx + tw + pad * 2
-                y1 = ly + 26 * s
-                d.rounded_rectangle([lx, ly, x1, y1], radius=9 * s,
-                                    fill=(232, 244, 255, 255),
-                                    outline=(133, 183, 235, 255), width=1 * s)
-                d.text((lx + pad, ly + 4 * s), label, font=self.font_link,
+            for url in self._orphan_links:
+                label = _fit_line(url, self.font_link, (bx1 - 34) * s - tx, d)
+                w = d.textlength(label, font=self.font_link)
+                d.text((tx, ly), label, font=self.font_link,
                        fill=(24, 95, 165, 255))
-                # 存 1x 客户区坐标，供 WM_LBUTTONUP / WM_SETCURSOR 命中
-                self._link_rects.append((url, (lx / s, ly / s, x1 / s, y1 / s)))
-                lx = x1 + 8 * s
+                d.line([(tx, ly + 22 * s), (tx + w, ly + 22 * s)],
+                       fill=(133, 183, 235, 255), width=1 * s)
+                self._link_rects.append((url, (tx / s, ly / s - 2,
+                                               (tx + w) / s, ly / s + 24)))
+                ly += 26 * s
 
         btn = (bx1 - 152, by1 - 58, bx1 - 20, by1 - 18)
         self.btn_rect = btn
@@ -2318,8 +2410,9 @@ class NoticeWindow:
                        font=self.font_time, fill=(24, 95, 165, 255))
                 d.text((time_x, (by0 + y) * s), hm, font=self.font_time,
                        fill=(24, 95, 165, 255))
-            d.text((name_x, (by0 + y) * s), text, font=self.font_body,
-                   fill=(44, 44, 42, 255))
+            _draw_line_chunks(d, name_x, (by0 + y) * s,
+                              _chunks_for_line(text, self._notice_links),
+                              self.font_body, s, self._link_rects)
 
     def _redraw(self):
         if not self.notice:

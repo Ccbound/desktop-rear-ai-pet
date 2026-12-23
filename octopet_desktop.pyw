@@ -990,6 +990,8 @@ kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
 kernel32.GetModuleHandleW.restype = wintypes.HINSTANCE
 kernel32.CreateMutexW.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR]
 kernel32.CreateMutexW.restype = wintypes.HANDLE
+kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+kernel32.CloseHandle.restype = wintypes.BOOL
 
 WS_EX_TOOLWINDOW = 0x00000080
 WS_EX_TOPMOST    = 0x00000008
@@ -2795,7 +2797,9 @@ class OctopPet:
                 return 1
             if msg == WM_DESTROY:
                 try:
-                    _stamp("WM_DESTROY (窗口销毁→退出, 菜单退出或系统关闭)")
+                    _stamp("WM_DESTROY restart=1 (重载配置→自我重启)"
+                           if getattr(self, "_restarting", False)
+                           else "WM_DESTROY (窗口销毁→退出, 菜单退出或系统关闭)")
                 except Exception:
                     pass
                 self.save_pos()
@@ -2963,10 +2967,11 @@ class OctopPet:
             })
 
     def reload_config(self):
-        """清进程探测缓存并即时读取最新双击配置，给可见反馈。
+        """右键「重新加载配置」：清缓存 + 一键自我重启，加载磁盘上最新的 .pyw。
 
-        双击配置本就实时读文件；真正需要刷新的是进程 PID/路径缓存——
-        AI 程序刚安装或换路径后，旧缓存会让双击指向错误位置。
+        主程序代码无法在进程内热替换（Win32 窗口/定时器/轮询线程都在内存里），
+        所以拉起一个带 --restart-wait 的新实例、本进程随即退出，
+        新实例会等旧实例释放单实例锁后接管，省掉手动关闭再双击启动。
         """
         try:
             _PID_CACHE.clear()
@@ -2975,6 +2980,20 @@ class OctopPet:
         # 主人纠正过两次文案：重载的是「桌宠自己的启动配置」，跟哪个 AI 无关，
         # 所以不再拼 default_app 或内部 key，固定只显示「已重载」。
         self._spawn("hint", W * 0.42, H * 0.30, text="已重载", vy=-22, decay=0.55)
+        py, script = sys.executable, os.path.abspath(__file__)
+        if not py or not os.path.exists(script):
+            return False
+        try:
+            subprocess.Popen(
+                [py, script, "--restart-wait"],
+                **_hidden_kwargs({"cwd": os.path.dirname(script),
+                                  "creationflags": 0x00000008 | 0x00000200,
+                                  "close_fds": True})
+            )
+        except Exception:
+            return False
+        self._restarting = True
+        user32.DestroyWindow(self.hwnd)   # 窗口线程内调用，走 WM_DESTROY 正常退出
         return True
 
     def launch_octop(self):
@@ -4318,12 +4337,21 @@ if __name__ == "__main__":
             pass
     atexit.register(_diag_exit)
     _stamp(f"START pid={os.getpid()} argv={sys.argv}")
-    # 单实例
-    if not kernel32.CreateMutexW(None, False, MUTEX_NAME):
-        pass
-    elif kernel32.GetLastError() == 183:        # ERROR_ALREADY_EXISTS
-        _diag.write("EXIT reason=mutex ALREADY_EXISTS (另一实例在跑)\n"); _diag.flush()
-        sys.exit(0)
+    # 单实例：--restart-wait 表示「重新加载配置」拉起的新实例，
+    # 旧进程尚未退完时短暂等锁（最多 12 秒），避免新实例被误判为重复实例直接退出。
+    _restart_wait = "--restart-wait" in sys.argv
+    _mutex_deadline = _t.time() + 12.0 if _restart_wait else 0.0
+    while True:
+        _h = kernel32.CreateMutexW(None, False, MUTEX_NAME)
+        if not _h:
+            break
+        if kernel32.GetLastError() != 183:        # 拿到锁，本实例有效
+            break
+        kernel32.CloseHandle(_h)
+        if not _restart_wait or _t.time() >= _mutex_deadline:
+            _diag.write("EXIT reason=mutex ALREADY_EXISTS (另一实例在跑)\n"); _diag.flush()
+            sys.exit(0)
+        _t.sleep(0.15)
     # 单实例互斥已由上面的 mutex 保证，不再扫描/强杀其它 python 进程。
     # 旧版这段"残留清理"会按命令行路径判断是否自己人，相对路径启动的实例
     # 因不含 DEPLOY_DIR 被误判为野进程强制终止 → 表现为桌宠"出来一下就闪退"。
